@@ -62,12 +62,18 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate Unified SHA256SUMS
+      - name: Flatten Plugin Artifact & Generate Unified SHA256SUMS
         run: |
           cd artifacts
-          sha256sum * > SHA256SUMS
+          if [ -f plugins/mock-ws-asr/plugin.wasm ]; then
+            mv plugins/mock-ws-asr/plugin.wasm ./plugin.wasm
+          fi
+          rm -rf plugins
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          files: |
+            artifacts/*
+            !artifacts/plugins
           generate_release_notes: true
