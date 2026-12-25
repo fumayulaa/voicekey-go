@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -13,6 +14,21 @@ const MaxUTF16Chunk = 20
 // ErrTargetFocusChanged indicates that the active window, edit control, or cursor/selection
 // changed (or could not be verified) when a destructive backspace rewrite was requested.
 var ErrTargetFocusChanged = errors.New("platform/typer: target edit focus or caret changed; destructive backspace halted")
+
+// VerifyInjectedInputCount validates that OS input synthesis (such as Win32 SendInput)
+// injected every requested event, catching UIPI elevation blocks or zero/partial injection.
+func VerifyInjectedInputCount(want, got int, sysErr error) error {
+	if want <= 0 {
+		return nil
+	}
+	if got != want {
+		if sysErr != nil && sysErr.Error() != "The operation completed successfully." {
+			return fmt.Errorf("platform: input injection blocked or incomplete (sent %d/%d: %w)", got, want, sysErr)
+		}
+		return fmt.Errorf("platform: input injection blocked or incomplete (sent %d/%d)", got, want)
+	}
+	return nil
+}
 
 // EvalWin32EditSelection determines whether an EM_GETSEL SendMessageTimeoutW response
 // represents a genuine Win32 Edit/RichEdit caret selection (including empty Edit controls

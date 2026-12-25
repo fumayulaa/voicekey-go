@@ -332,15 +332,16 @@ func makeKeyInput(vk, scan uint16, flags uint32) winInput {
 	}
 }
 
-func sendWinInputs(inputs []winInput) {
+func sendWinInputs(inputs []winInput) error {
 	if len(inputs) == 0 {
-		return
+		return nil
 	}
-	_, _, _ = procSendInput.Call(
+	sent, _, callErr := procSendInput.Call(
 		uintptr(len(inputs)),
 		uintptr(unsafe.Pointer(&inputs[0])),
 		unsafe.Sizeof(inputs[0]),
 	)
+	return VerifyInjectedInputCount(len(inputs), int(sent), callErr)
 }
 
 func (b *windowsBackend) InjectKey(code uint32, down bool) error {
@@ -348,8 +349,7 @@ func (b *windowsBackend) InjectKey(code uint32, down bool) error {
 	if !down {
 		flags = keyeventfKeyUp
 	}
-	sendWinInputs([]winInput{makeKeyInput(uint16(code), 0, flags)})
-	return nil
+	return sendWinInputs([]winInput{makeKeyInput(uint16(code), 0, flags)})
 }
 
 func (b *windowsBackend) Backspace(n int) error {
@@ -363,8 +363,7 @@ func (b *windowsBackend) Backspace(n int) error {
 			makeKeyInput(vkBack, 0, keyeventfKeyUp),
 		)
 	}
-	sendWinInputs(inputs)
-	return nil
+	return sendWinInputs(inputs)
 }
 
 func (b *windowsBackend) TypeText(text string) error {
@@ -379,8 +378,7 @@ func (b *windowsBackend) TypeText(text string) error {
 			makeKeyInput(0, u, keyeventfUnicode|keyeventfKeyUp),
 		)
 	}
-	sendWinInputs(inputs)
-	return nil
+	return sendWinInputs(inputs)
 }
 
 func winClipboardSeq() uint64 {
@@ -406,12 +404,17 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 		return err
 	}
 
-	sendWinInputs([]winInput{
+	if sendErr := sendWinInputs([]winInput{
 		makeKeyInput(vkControl, 0, 0),
 		makeKeyInput(vkV, 0, 0),
 		makeKeyInput(vkV, 0, keyeventfKeyUp),
 		makeKeyInput(vkControl, 0, keyeventfKeyUp),
-	})
+	}); sendErr != nil {
+		_ = b.clipLease.CompleteRestore(leaseGen, writeSeq, func(expectedSeq uint64, orig []winClipboardEntry) error {
+			return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
+		})
+		return sendErr
+	}
 
 	go func() {
 		select {

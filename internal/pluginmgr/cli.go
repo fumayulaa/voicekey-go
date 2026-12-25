@@ -162,6 +162,7 @@ func cmdAdd(ctx context.Context, store *Store, args []string, opts CLIOptions) e
 				return oerr
 			}
 			explicitOrigin = orig
+			dir = filepath.FromSlash(orig.Locator)
 		}
 	}
 	if explicitOrigin.IsZero() {
@@ -239,6 +240,7 @@ func cmdUpdate(store *Store, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	dir = filepath.FromSlash(explicitOrigin.Locator)
 	manB, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
 		return err

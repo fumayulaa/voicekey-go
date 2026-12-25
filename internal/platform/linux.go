@@ -437,13 +437,13 @@ func (b *linuxBackend) InjectKey(code uint32, down bool) error {
 			}
 			return exec.Command("ydotool", "key", fmt.Sprintf("%d:%s", code, state)).Run()
 		}
-		return nil
+		return errors.New("platform/linux: ydotool not found for Wayland key injection")
 	}
 	b.mu.Lock()
 	conn := b.xconn
 	b.mu.Unlock()
 	if conn == nil {
-		return nil
+		return errors.New("platform/linux: X11 connection unavailable for XTest key injection")
 	}
 	evType := byte(xproto.KeyRelease)
 	if down {
@@ -464,12 +464,34 @@ func (b *linuxBackend) Backspace(n int) error {
 			}
 			return exec.Command("wtype", args...).Run()
 		}
+		if _, err := exec.LookPath("ydotool"); err == nil {
+			args := make([]string, 0, n*2+1)
+			args = append(args, "key")
+			for range n {
+				args = append(args, "14:1", "14:0")
+			}
+			return exec.Command("ydotool", args...).Run()
+		}
+		return errors.New("platform/linux: neither wtype nor ydotool found for Wayland backspace")
 	}
-	for range n {
-		_ = b.InjectKey(x11KeyBackSpc, true)
-		_ = b.InjectKey(x11KeyBackSpc, false)
+	b.mu.Lock()
+	hasXConn := b.xconn != nil
+	b.mu.Unlock()
+	if hasXConn {
+		for range n {
+			if err := b.InjectKey(x11KeyBackSpc, true); err != nil {
+				return err
+			}
+			if err := b.InjectKey(x11KeyBackSpc, false); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	return nil
+	if _, err := exec.LookPath("xdotool"); err == nil {
+		return exec.Command("xdotool", "key", "--clearmodifiers", "--repeat", fmt.Sprintf("%d", n), "BackSpace").Run()
+	}
+	return errors.New("platform/linux: neither X11 XTest connection nor xdotool available for Backspace")
 }
 
 func (b *linuxBackend) TypeText(text string) error {
@@ -480,15 +502,7 @@ func (b *linuxBackend) TypeText(text string) error {
 		if _, err := exec.LookPath("wtype"); err == nil {
 			return exec.Command("wtype", "--", text).Run()
 		}
-		if _, err := exec.LookPath("wl-copy"); err == nil {
-			if err := writeCmdStdin("wl-copy", text); err == nil {
-				if _, err := exec.LookPath("ydotool"); err == nil {
-					return exec.Command("ydotool", "key", "29:1", "47:1", "47:0", "29:0").Run()
-				}
-				return nil
-			}
-		}
-		return nil
+		return b.PasteText(context.Background(), text)
 	}
 	if _, err := exec.LookPath("xdotool"); err == nil {
 		return exec.Command("xdotool", "type", "--clearmodifiers", "--", text).Run()
@@ -509,6 +523,11 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	if b.isWayland {
 		if _, err := exec.LookPath("wl-copy"); err != nil {
 			return errors.New("platform/linux: wl-copy not found on Wayland")
+		}
+		_, errWtype := exec.LookPath("wtype")
+		_, errYdotool := exec.LookPath("ydotool")
+		if errWtype != nil && errYdotool != nil {
+			return errors.New("platform/linux: neither wtype nor ydotool found for Wayland paste")
 		}
 		readCur := func() string {
 			s, _ := readCmdStdout("wl-paste")
@@ -534,10 +553,20 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := exec.LookPath("wtype"); err == nil {
-			_ = exec.Command("wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl").Run()
-		} else if _, err := exec.LookPath("ydotool"); err == nil {
-			_ = exec.Command("ydotool", "key", "29:1", "47:1", "47:0", "29:0").Run()
+		var injectErr error
+		if errWtype == nil {
+			injectErr = exec.Command("wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl").Run()
+		} else {
+			injectErr = exec.Command("ydotool", "key", "29:1", "47:1", "47:0", "29:0").Run()
+		}
+		if injectErr != nil {
+			_ = b.clipLease.CompleteRestore(gen, tok, func(expected uint64, orig string) error {
+				if hashTextToken(readCur()) == expected {
+					return writeCmdStdin("wl-copy", orig)
+				}
+				return nil
+			})
+			return fmt.Errorf("platform/linux: Wayland Ctrl+V injection failed: %w", injectErr)
 		}
 		go func() {
 			select {
@@ -574,6 +603,13 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	if copyBin == "" {
 		return fmt.Errorf("platform/linux: no clipboard tool found (install xclip, xsel, or wl-clipboard)")
 	}
+	_, errXdotool := exec.LookPath("xdotool")
+	b.mu.Lock()
+	hasXConn := b.xconn != nil
+	b.mu.Unlock()
+	if errXdotool != nil && !hasXConn {
+		return errors.New("platform/linux: neither xdotool nor X11 XTest connection available for X11 paste")
+	}
 
 	readCur := func() string {
 		s, _ := readCmdStdout(pasteBin, pasteArgs...)
@@ -601,8 +637,26 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := exec.LookPath("xdotool"); err == nil {
-		_ = exec.Command("xdotool", "key", "--clearmodifiers", "ctrl+v").Run()
+	var injectErr error
+	if errXdotool == nil {
+		injectErr = exec.Command("xdotool", "key", "--clearmodifiers", "ctrl+v").Run()
+	} else {
+		// X11 XTest fallback: Control_L (37) + v (55)
+		injectErr = errors.Join(
+			b.InjectKey(37, true),
+			b.InjectKey(55, true),
+			b.InjectKey(55, false),
+			b.InjectKey(37, false),
+		)
+	}
+	if injectErr != nil {
+		_ = b.clipLease.CompleteRestore(gen, tok, func(expected uint64, orig string) error {
+			if hashTextToken(readCur()) == expected {
+				return writeCmdStdin(copyBin, orig, copyArgs...)
+			}
+			return nil
+		})
+		return fmt.Errorf("platform/linux: X11 Ctrl+V injection failed: %w", injectErr)
 	}
 	go func() {
 		select {

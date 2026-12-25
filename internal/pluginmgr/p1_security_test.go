@@ -217,3 +217,73 @@ func TestP1CrossOriginReplaceRollbackAndUpdateDirSpoofing(t *testing.T) {
 		t.Fatalf("expected Bob's kv.json wiped on cross-origin rollback, stat err=%v", err)
 	}
 }
+
+func TestP1DistinctLocalPathsWithCaseOrTrailingSpaceNeverShareOrigin(t *testing.T) {
+	base := t.TempDir()
+	origUpper, err := NewLocalDirOrigin(filepath.Join(base, "PluginAlpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLower, err := NewLocalDirOrigin(filepath.Join(base, "pluginalpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origUpper.Equal(origLower) {
+		t.Fatalf("expected distinct case local paths to produce unequal origins, got %s == %s", origUpper, origLower)
+	}
+
+	origPlain, err := NewLocalDirOrigin(filepath.Join(base, "dir-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSpace, err := NewLocalDirOrigin(filepath.Join(base, "dir-a "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origPlain.Equal(origSpace) {
+		t.Fatalf("expected trailing-space directory path not to TrimSpace-collide with plain directory, got %s == %s", origPlain, origSpace)
+	}
+
+	// End-to-end CLI verification with two distinct real local directories on disk:
+	dataDir := t.TempDir()
+	store := NewStore(dataDir)
+	dir1 := filepath.Join(base, "PublisherOne")
+	dir2 := filepath.Join(base, "PublisherTwo")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wasm := []byte("wasm-" + filepath.Base(d))
+		man := vktypes.PluginManifest{
+			ID:      "local-asr",
+			Name:    "Local ASR",
+			Version: "1.0.0",
+			API:     "v1",
+			Kind:    "asr",
+			SHA256:  ComputeSHA256(wasm),
+			Auth:    vktypes.AuthSpec{Type: "api_key"},
+		}
+		mb, _ := json.Marshal(man)
+		_ = os.WriteFile(filepath.Join(d, "manifest.json"), mb, 0o644)
+		_ = os.WriteFile(filepath.Join(d, "plugin.wasm"), wasm, 0o644)
+	}
+
+	var out bytes.Buffer
+	if err := RunPluginCLI(context.Background(), []string{"add", "--yes", dir1}, CLIOptions{DataDir: dataDir, Stdout: &out, Stderr: &out}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAuth("local-asr", "secret-dir1"); err != nil {
+		t.Fatal(err)
+	}
+	// Attempting to update or add from dir2 must be blocked with ErrOriginMismatch and preserve secret-dir1!
+	if err := RunPluginCLI(context.Background(), []string{"update", dir2}, CLIOptions{DataDir: dataDir, Stdout: &out, Stderr: &out}); !errors.Is(err, ErrOriginMismatch) {
+		t.Fatalf("expected ErrOriginMismatch updating from distinct local dir2, got %v", err)
+	}
+	rf, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rf.Plugins["local-asr"].Auth != "secret-dir1" {
+		t.Fatalf("expected secret-dir1 preserved, got %q", rf.Plugins["local-asr"].Auth)
+	}
+}

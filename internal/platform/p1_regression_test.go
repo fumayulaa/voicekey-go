@@ -271,3 +271,15 @@ func TestP1TyperVerifiesIntraWindowControlCaretAndWin32EmptyEdit(t *testing.T) {
 		t.Fatalf("expected 0 backspaces after cursor move, got backsp=%d pending=%q", bk2.backsp, typer2.Pending())
 	}
 }
+
+func TestP1VerifyInjectedInputCountCatchesUIPIZeroAndPartialSendInput(t *testing.T) {
+	if err := VerifyInjectedInputCount(4, 4, nil); err != nil {
+		t.Fatalf("expected full injection 4/4 to pass, got %v", err)
+	}
+	if err := VerifyInjectedInputCount(4, 0, errors.New("Access is denied.")); err == nil {
+		t.Fatal("expected UIPI-blocked SendInput (0/4) to return non-nil error")
+	}
+	if err := VerifyInjectedInputCount(4, 2, nil); err == nil {
+		t.Fatal("expected partial SendInput (2/4) to return non-nil error")
+	}
+}

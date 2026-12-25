@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"unicode/utf8"
@@ -525,5 +526,42 @@ func TestP1PartialThenErrorNeverAutoPastesAndPendingUserEntrypoints(t *testing.T
 	}
 	if ctl.PendingTranscript() != "" {
 		t.Fatalf("expected PendingTranscript dismissed by Escape, got %q", ctl.PendingTranscript())
+	}
+}
+
+func TestP1RealPlatformBackendMissingHelpersRetainsPendingTranscript(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("headless empty-PATH real backend test runs on Linux CI")
+	}
+	// Use a REAL platform.DefaultBackend() with an empty PATH and unset DISPLAY/WAYLAND_DISPLAY so both
+	// real PasteText and real TypeText fail closed (verifying zero false-success nil returns!).
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("DISPLAY", "")
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+
+	realBk := platform.DefaultBackend()
+	cap := audio.NewFakeCapture()
+	prov := &recordingProvider{
+		id:   "doubao",
+		spec: vktypes.DefaultSpeechSpec(),
+	}
+	ctl := NewController(Config{
+		Backend:   realBk,
+		Capture:   cap,
+		Providers: []vktypes.Provider{prov},
+		Settings:  Settings{ActiveProviderID: "doubao", StreamTyping: true},
+	})
+	defer ctl.Shutdown()
+
+	ctl.mu.Lock()
+	ctl.pendingText = "真实后端注入失败不丢稿"
+	ctl.mu.Unlock()
+
+	err := ctl.ConfirmPendingCommit(context.Background())
+	if err == nil {
+		t.Fatal("expected real Linux backend with missing helpers to return error on ConfirmPendingCommit")
+	}
+	if got := ctl.PendingTranscript(); got != "真实后端注入失败不丢稿" {
+		t.Fatalf("expected PendingTranscript retained when real backend injection fails, got %q", got)
 	}
 }

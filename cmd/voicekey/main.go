@@ -35,7 +35,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.3"
+const AppVersion = "1.0.4"
 
 func main() {
 	if len(os.Args) > 1 {

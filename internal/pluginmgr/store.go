@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -63,55 +62,49 @@ func NewGitHubOrigin(repo string) (PluginOrigin, error) {
 	return PluginOrigin{Kind: "github", Locator: parts[0] + "/" + parts[1]}, nil
 }
 
-// NewLocalDirOrigin constructs a verified local filesystem directory origin.
+// NewLocalDirOrigin constructs a verified local filesystem directory origin from the exact
+// path read on disk (filepath.Abs/Clean without TrimSpace or blind ToLower case-folding,
+// so two distinct valid directories never collide on Origin identity).
 func NewLocalDirOrigin(dir string) (PluginOrigin, error) {
-	d := strings.TrimSpace(dir)
-	if d == "" {
+	if dir == "" {
 		return PluginOrigin{}, errors.New("pluginmgr: empty local plugin directory")
 	}
-	abs, err := filepath.Abs(filepath.Clean(d))
+	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return PluginOrigin{}, err
 	}
-	loc := filepath.ToSlash(abs)
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		loc = strings.ToLower(loc)
-	}
-	return PluginOrigin{Kind: "local", Locator: loc}, nil
+	return PluginOrigin{Kind: "local", Locator: filepath.ToSlash(abs)}, nil
 }
 
-// ParsePluginOrigin is used only by legacy single-string callers (e.g. unit tests passing
-// "local" or "github:owner/repo" when ExplicitOrigin is unset). If source exists as a real
-// local directory on disk, it ALWAYS resolves to Kind="local" before checking any URL/prefix.
+// ParsePluginOrigin resolves legacy single-string callers when ExplicitOrigin is unset.
+// Exact local paths are checked via os.Stat/NewLocalDirOrigin without TrimSpace or ToLower.
 func ParsePluginOrigin(source, sourceURL string) PluginOrigin {
-	s := strings.TrimSpace(source)
-	if s == "local" {
+	if source == "local" {
 		return PluginOrigin{Kind: "test", Locator: "local"}
 	}
-	if s != "" {
-		if st, err := os.Stat(s); err == nil && st.IsDir() {
-			if orig, err := NewLocalDirOrigin(s); err == nil {
+	if source != "" {
+		if st, err := os.Stat(source); err == nil && st.IsDir() {
+			if orig, err := NewLocalDirOrigin(source); err == nil {
 				return orig
 			}
 		}
-	}
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "github:") {
-		if orig, err := NewGitHubOrigin(strings.TrimPrefix(lower, "github:")); err == nil {
-			return orig
-		}
-	}
-	if strings.HasPrefix(lower, "https://github.com/") {
-		repo := strings.Trim(strings.TrimPrefix(lower, "https://github.com/"), "/")
-		parts := strings.Split(repo, "/")
-		if len(parts) >= 2 {
-			if orig, err := NewGitHubOrigin(parts[0] + "/" + parts[1]); err == nil {
+		trimmed := strings.TrimSpace(source)
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "github:") {
+			if orig, err := NewGitHubOrigin(strings.TrimPrefix(lower, "github:")); err == nil {
 				return orig
 			}
 		}
-	}
-	if s != "" {
-		if orig, err := NewLocalDirOrigin(s); err == nil {
+		if strings.HasPrefix(lower, "https://github.com/") {
+			repo := strings.Trim(strings.TrimPrefix(lower, "https://github.com/"), "/")
+			parts := strings.Split(repo, "/")
+			if len(parts) >= 2 {
+				if orig, err := NewGitHubOrigin(parts[0] + "/" + parts[1]); err == nil {
+					return orig
+				}
+			}
+		}
+		if orig, err := NewLocalDirOrigin(source); err == nil {
 			return orig
 		}
 	}

@@ -408,14 +408,17 @@ func (b *darwinBackend) StartHotkeyListener(ctx context.Context, fn HookFunc) er
 	return nil
 }
 
-func (b *darwinBackend) postKey(keyCode uint16, down bool, flags uint64) {
+func (b *darwinBackend) postKey(keyCode uint16, down bool, flags uint64) error {
+	if !macSym.axIsProcessTrusted() {
+		return errors.New("platform/darwin: Accessibility permission not granted for CGEventPost")
+	}
 	src := macSym.cgEventSourceCreate(cgEventSourceHID)
 	if src != 0 {
 		defer macSym.cfRelease(src)
 	}
 	ev := macSym.cgEventCreateKeyboardEvent(src, keyCode, down)
 	if ev == 0 {
-		return
+		return errors.New("platform/darwin: CGEventCreateKeyboardEvent returned nil")
 	}
 	defer macSym.cfRelease(ev)
 	macSym.cgEventSetIntegerValueField(ev, cgFieldUserData, MagicUserData)
@@ -423,14 +426,14 @@ func (b *darwinBackend) postKey(keyCode uint16, down bool, flags uint64) {
 		macSym.cgEventSetFlags(ev, flags)
 	}
 	macSym.cgEventPost(cgSessionEventTap, ev)
+	return nil
 }
 
 func (b *darwinBackend) InjectKey(code uint32, down bool) error {
 	if err := macSym.load(); err != nil {
 		return err
 	}
-	b.postKey(uint16(code), down, 0)
-	return nil
+	return b.postKey(uint16(code), down, 0)
 }
 
 func (b *darwinBackend) Backspace(n int) error {
@@ -441,8 +444,12 @@ func (b *darwinBackend) Backspace(n int) error {
 		return err
 	}
 	for range n {
-		b.postKey(macKeyDelete, true, 0)
-		b.postKey(macKeyDelete, false, 0)
+		if err := b.postKey(macKeyDelete, true, 0); err != nil {
+			return err
+		}
+		if err := b.postKey(macKeyDelete, false, 0); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -454,6 +461,9 @@ func (b *darwinBackend) TypeText(text string) error {
 	if err := macSym.load(); err != nil {
 		return err
 	}
+	if !macSym.axIsProcessTrusted() {
+		return errors.New("platform/darwin: Accessibility permission not granted for CGEventPost")
+	}
 	src := macSym.cgEventSourceCreate(cgEventSourceHID)
 	if src != 0 {
 		defer macSym.cfRelease(src)
@@ -461,18 +471,24 @@ func (b *darwinBackend) TypeText(text string) error {
 	for _, chunk := range SplitUTF16Chunks(text, MaxUTF16Chunk) {
 		down := macSym.cgEventCreateKeyboardEvent(src, 0, true)
 		up := macSym.cgEventCreateKeyboardEvent(src, 0, false)
-		if down != 0 {
-			macSym.cgEventSetIntegerValueField(down, cgFieldUserData, MagicUserData)
-			macSym.cgEventKeyboardSetUnicodeString(down, uintptr(len(chunk)), &chunk[0])
-			macSym.cgEventPost(cgSessionEventTap, down)
-			macSym.cfRelease(down)
+		if down == 0 || up == 0 {
+			if down != 0 {
+				macSym.cfRelease(down)
+			}
+			if up != 0 {
+				macSym.cfRelease(up)
+			}
+			return errors.New("platform/darwin: CGEventCreateKeyboardEvent returned nil")
 		}
-		if up != 0 {
-			macSym.cgEventSetIntegerValueField(up, cgFieldUserData, MagicUserData)
-			macSym.cgEventKeyboardSetUnicodeString(up, uintptr(len(chunk)), &chunk[0])
-			macSym.cgEventPost(cgSessionEventTap, up)
-			macSym.cfRelease(up)
-		}
+		macSym.cgEventSetIntegerValueField(down, cgFieldUserData, MagicUserData)
+		macSym.cgEventKeyboardSetUnicodeString(down, uintptr(len(chunk)), &chunk[0])
+		macSym.cgEventPost(cgSessionEventTap, down)
+		macSym.cfRelease(down)
+
+		macSym.cgEventSetIntegerValueField(up, cgFieldUserData, MagicUserData)
+		macSym.cgEventKeyboardSetUnicodeString(up, uintptr(len(chunk)), &chunk[0])
+		macSym.cgEventPost(cgSessionEventTap, up)
+		macSym.cfRelease(up)
 	}
 	return nil
 }
@@ -514,8 +530,18 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 		return err
 	}
 
-	b.postKey(macKeyV, true, cgFlagCmd)
-	b.postKey(macKeyV, false, cgFlagCmd)
+	if kerr := errors.Join(
+		b.postKey(macKeyV, true, cgFlagCmd),
+		b.postKey(macKeyV, false, cgFlagCmd),
+	); kerr != nil {
+		_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
+			if uint64(macPasteboardChangeCount(pb)) != expected {
+				return nil
+			}
+			return macPasteboardRestore(pb, orig)
+		})
+		return kerr
+	}
 
 	go func() {
 		select {
