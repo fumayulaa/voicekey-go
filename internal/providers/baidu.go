@@ -151,7 +151,7 @@ func (p *BaiduProvider) Manifest() vktypes.PluginManifest {
 	return vktypes.PluginManifest{
 		ID:      "baidu",
 		Name:    "百度输入法",
-		Version: "1.0.1",
+		Version: "1.0.2",
 		API:     "v1",
 		Kind:    "cloud",
 		Builtin: true,
@@ -192,31 +192,43 @@ func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEv
 		hc = baiduHTTPClient()
 	}
 
+	sessCtx, sessCancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
+	// Ensure cancelling sessCtx immediately unblocks any synchronous pw.Write or pr.Read without taking s.mu.
+	stopPipeWatch := context.AfterFunc(sessCtx, func() {
+		cancelErr := sessCtx.Err()
+		if cancelErr == nil {
+			cancelErr = errors.New("baidu session cancelled")
+		}
+		_ = pw.CloseWithError(cancelErr)
+		_ = pr.CloseWithError(cancelErr)
+	})
+
 	s := &baiduSession{
-		p:         p,
-		sessionID: sessionID,
-		onEvent:   onEvent,
-		start:     time.Now(),
-		pw:        pw,
-		first:     true,
-		upDone:    make(chan error, 1),
-		downDone:  make(chan error, 1),
+		p:          p,
+		sessionID:  sessionID,
+		onEvent:    onEvent,
+		start:      time.Now(),
+		sessCtx:    sessCtx,
+		sessCancel: sessCancel,
+		stopWatch:  stopPipeWatch,
+		pw:         pw,
+		first:      true,
+		upDone:     make(chan error, 1),
+		downDone:   make(chan error, 1),
 	}
 
-	downReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/down?sn="+sn, nil)
+	downReq, err := http.NewRequestWithContext(sessCtx, http.MethodPost, p.BaseURL+"/down?sn="+sn, nil)
 	if err != nil {
-		_ = pw.Close()
-		_ = pr.Close()
+		s.abortPipe(err)
 		return nil, err
 	}
 	downReq.Header.Set("Content-Type", "text/json")
 	downReq.Header.Set("Accept-Encoding", "identity")
 
-	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/up?sn="+sn, pr)
+	upReq, err := http.NewRequestWithContext(sessCtx, http.MethodPost, p.BaseURL+"/up?sn="+sn, pr)
 	if err != nil {
-		_ = pw.Close()
-		_ = pr.Close()
+		s.abortPipe(err)
 		return nil, err
 	}
 	upReq.Header.Set("Content-Type", "application/octet-stream")
@@ -247,7 +259,9 @@ func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEv
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			s.downDone <- fmt.Errorf("baidu down HTTP %d", resp.StatusCode)
+			derr := fmt.Errorf("baidu down HTTP %d", resp.StatusCode)
+			_ = pr.CloseWithError(derr)
+			s.downDone <- derr
 			return
 		}
 		var buf []byte
@@ -289,21 +303,25 @@ func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEv
 		}
 	}()
 
-	if _, err := pw.Write(startPkt); err != nil {
-		_ = pw.Close()
+	if err := s.writePipeUnlocked(ctx, startPkt); err != nil {
+		s.abortPipe(err)
 		return nil, err
 	}
-	_, _ = pw.Write(baiduPacket(5, []byte(`{"realtime-log":"INPUT&a1&13.3.16.2&0&com.baidu.input"}`)))
+	_ = s.writePipeUnlocked(ctx, baiduPacket(5, []byte(`{"realtime-log":"INPUT&a1&13.3.16.2&0&com.baidu.input"}`)))
 	return s, nil
 }
 
 type baiduSession struct {
-	p         *BaiduProvider
-	sessionID string
-	onEvent   func(vktypes.TranscriptEvent)
-	start     time.Time
+	p          *BaiduProvider
+	sessionID  string
+	onEvent    func(vktypes.TranscriptEvent)
+	start      time.Time
+	sessCtx    context.Context
+	sessCancel context.CancelFunc
+	stopWatch  func() bool
 
 	mu         sync.Mutex
+	writeMu    sync.Mutex // serializes pw.Write outside s.mu so Cancel() never deadlocks on s.mu
 	pw         *io.PipeWriter
 	batch      []byte
 	count      int
@@ -315,6 +333,40 @@ type baiduSession struct {
 	closed     bool
 	upDone     chan error
 	downDone   chan error
+}
+
+func (s *baiduSession) abortPipe(err error) {
+	if err == nil {
+		err = errors.New("baidu session aborted")
+	}
+	_ = s.pw.CloseWithError(err)
+	if s.sessCancel != nil {
+		s.sessCancel()
+	}
+	if s.stopWatch != nil {
+		s.stopWatch()
+	}
+}
+
+func (s *baiduSession) writePipeUnlocked(ctx context.Context, pkt []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.sessCtx.Err(); err != nil {
+		return err
+	}
+	stopCaller := context.AfterFunc(ctx, func() {
+		_ = s.pw.CloseWithError(ctx.Err())
+	})
+	defer stopCaller()
+
+	s.writeMu.Lock()
+	_, err := s.pw.Write(pkt)
+	s.writeMu.Unlock()
+	return err
 }
 
 func (s *baiduSession) onFrame(typ byte, body []byte) bool {
@@ -365,14 +417,15 @@ func (s *baiduSession) onFrame(typ byte, body []byte) bool {
 	return done
 }
 
-func (s *baiduSession) PushFrame(_ context.Context, frame vktypes.EncodedFrame) error {
+func (s *baiduSession) PushFrame(ctx context.Context, frame vktypes.EncodedFrame) error {
 	if len(frame.RawBytes) != baiduCBRFrameBytes || frame.FinalRange == 0 {
 		return fmt.Errorf("baidu invalid CBR Opus frame: len=%d final_range=%d (want len=%d and non-zero final_range)",
 			len(frame.RawBytes), frame.FinalRange, baiduCBRFrameBytes)
 	}
+	var flushPkt []byte
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.batch = append(s.batch, baiduEncodeFrame(frame.RawBytes, frame.FinalRange)...)
@@ -386,13 +439,21 @@ func (s *baiduSession) PushFrame(_ context.Context, frame vktypes.EncodedFrame) 
 		payload = append(payload, s.batch...)
 		s.batch = s.batch[:0]
 		s.count = 0
-		_, err := s.pw.Write(baiduPacket(1, payload))
-		return err
+		flushPkt = baiduPacket(1, payload)
+	}
+	s.mu.Unlock()
+
+	if len(flushPkt) > 0 {
+		return s.writePipeUnlocked(ctx, flushPkt)
 	}
 	return nil
 }
 
 func (s *baiduSession) Finish(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var flushPkt []byte
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -407,11 +468,8 @@ func (s *baiduSession) Finish(ctx context.Context) error {
 		}
 		payload = append(payload, s.batch...)
 		s.batch = nil
-		_, _ = s.pw.Write(baiduPacket(1, payload))
+		flushPkt = baiduPacket(1, payload)
 	}
-	_, _ = s.pw.Write(baiduPacket(9, nil))
-	_, _ = s.pw.Write(baiduPacket(7, nil))
-	_ = s.pw.Close()
 	s.mu.Unlock()
 
 	upTimeout := s.p.UpTimeout
@@ -423,23 +481,45 @@ func (s *baiduSession) Finish(ctx context.Context) error {
 		downTimeout = 8 * time.Second
 	}
 
+	// Arm deadline BEFORE flushing final pipe packets so a stalled upstream reader cannot block Finish.
+	finCtx, finCancel := context.WithTimeout(ctx, upTimeout)
+	defer finCancel()
+	defer func() {
+		if s.sessCancel != nil {
+			s.sessCancel()
+		}
+		if s.stopWatch != nil {
+			s.stopWatch()
+		}
+	}()
+
+	var writeErr error
+	if len(flushPkt) > 0 {
+		writeErr = s.writePipeUnlocked(finCtx, flushPkt)
+	}
+	if writeErr == nil {
+		writeErr = s.writePipeUnlocked(finCtx, baiduPacket(9, nil))
+	}
+	if writeErr == nil {
+		writeErr = s.writePipeUnlocked(finCtx, baiduPacket(7, nil))
+	}
+	s.writeMu.Lock()
+	_ = s.pw.Close()
+	s.writeMu.Unlock()
+
 	var upErr, downErr error
 	select {
 	case upErr = <-s.upDone:
-	case <-time.After(upTimeout):
-		upErr = errors.New("baidu upstream timeout")
-	case <-ctx.Done():
-		upErr = ctx.Err()
+	case <-finCtx.Done():
+		upErr = finCtx.Err()
 	}
 
+	downCtx, downCancel := context.WithTimeout(ctx, downTimeout)
+	defer downCancel()
 	select {
 	case downErr = <-s.downDone:
-	case <-time.After(downTimeout):
-		downErr = errors.New("baidu downstream timeout")
-	case <-ctx.Done():
-		if downErr == nil {
-			downErr = ctx.Err()
-		}
+	case <-downCtx.Done():
+		downErr = downCtx.Err()
 	}
 
 	s.mu.Lock()
@@ -456,6 +536,8 @@ func (s *baiduSession) Finish(ctx context.Context) error {
 		finalErr = downErr
 	case upErr != nil:
 		finalErr = upErr
+	case writeErr != nil:
+		finalErr = writeErr
 	case !terminalOK:
 		finalErr = errors.New("baidu stream finished without verified terminal state")
 	}
@@ -472,11 +554,23 @@ func (s *baiduSession) Cancel() error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		if s.sessCancel != nil {
+			s.sessCancel()
+		}
 		return nil
 	}
 	s.closed = true
 	s.batch = nil
 	pw := s.pw
 	s.mu.Unlock()
-	return pw.CloseWithError(errors.New("cancelled"))
+
+	cancelErr := errors.New("cancelled")
+	_ = pw.CloseWithError(cancelErr)
+	if s.sessCancel != nil {
+		s.sessCancel()
+	}
+	if s.stopWatch != nil {
+		s.stopWatch()
+	}
+	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"strconv"
@@ -65,6 +66,7 @@ type PortalShortcutSpec struct {
 type linuxBackend struct {
 	isWayland bool
 	vol       *linuxVolumeBackend
+	clipLease ClipboardLease[string]
 	mu        sync.Mutex
 	xconn     *xgb.Conn
 }
@@ -106,16 +108,15 @@ func (b *linuxBackend) startX11Listener(ctx context.Context, fn HookFunc) error 
 	setup := xproto.Setup(conn)
 	root := setup.DefaultScreen(conn).Root
 
-	// Build raw XI2 XISelectEvents request selecting XI_RawKeyPress | XI_RawKeyRelease on root.
 	mask := uint32((1 << xiEventRawKeyPress) | (1 << xiEventRawKeyRel))
 	req := make([]byte, 20)
 	req[0] = ext.MajorOpcode
 	req[1] = xiSelectEventsReq
-	xgb.Put16(req[2:], 5) // length in 4-byte units
+	xgb.Put16(req[2:], 5)
 	xgb.Put32(req[4:], uint32(root))
-	xgb.Put16(req[8:], 1) // num_masks
+	xgb.Put16(req[8:], 1)
 	xgb.Put16(req[12:], xiDeviceAllMaster)
-	xgb.Put16(req[14:], 1) // mask_len in 4-byte units
+	xgb.Put16(req[14:], 1)
 	xgb.Put32(req[16:], mask)
 	cookie := conn.NewCookie(false, false)
 	conn.NewRequest(req, cookie)
@@ -166,9 +167,6 @@ func (b *linuxBackend) startX11Listener(ctx context.Context, fn HookFunc) error 
 	return nil
 }
 
-// portalExpectedRequestPath predicts the XDG Desktop Portal Request object path
-// (/org/freedesktop/portal/desktop/request/<sender>/<token>) so signal match rules
-// can be installed BEFORE issuing the method call (avoiding race with fast replies).
 func portalExpectedRequestPath(senderName, token string) dbus.ObjectPath {
 	sanitized := strings.TrimPrefix(senderName, ":")
 	sanitized = strings.ReplaceAll(sanitized, ".", "_")
@@ -202,8 +200,6 @@ func parsePortalBoundShortcuts(results map[string]dbus.Variant) ([]string, error
 	if !ok {
 		return nil, errors.New("platform/linux: portal BindShortcuts response missing shortcuts list")
 	}
-	// godbus decodes a(sa{sv}) into [][]any or []PortalShortcutSpec depending on introspection;
-	// handle both representations cleanly.
 	var ids []string
 	switch list := v.Value().(type) {
 	case []PortalShortcutSpec:
@@ -227,6 +223,23 @@ func parsePortalBoundShortcuts(results map[string]dbus.Variant) ([]string, error
 		return nil, errors.New("platform/linux: portal BindShortcuts bound zero shortcuts")
 	}
 	return ids, nil
+}
+
+func portalEventForSignal(memberName, shortcutID string) (KeyEvent, bool) {
+	switch shortcutID {
+	case portalShortcutHoldID:
+		switch memberName {
+		case portalShortcutsIface + ".Activated":
+			return KeyEvent{Kind: KeyPortalHoldDown}, true
+		case portalShortcutsIface + ".Deactivated":
+			return KeyEvent{Kind: KeyPortalHoldUp}, true
+		}
+	case portalShortcutTapID:
+		if memberName == portalShortcutsIface+".Activated" {
+			return KeyEvent{Kind: KeyPortalTap}, true
+		}
+	}
+	return KeyEvent{}, false
 }
 
 func callPortalRequest(
@@ -306,7 +319,7 @@ func defaultWaylandShortcutsSpec() []PortalShortcutSpec {
 			ID: portalShortcutHoldID,
 			Options: map[string]dbus.Variant{
 				"description":       dbus.MakeVariant("VoiceKey 按住说话 (Hold to Talk)"),
-				"preferred_trigger": dbus.MakeVariant("ALT+ grave"),
+				"preferred_trigger": dbus.MakeVariant("ALT+grave"),
 			},
 		},
 		{
@@ -326,10 +339,8 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 	}
 	obj := conn.Object(portalBusName, dbus.ObjectPath(portalObjectPath))
 
-	// Register app ID per xdg-desktop-portal Registry protocol (best-effort on older portals).
 	_ = obj.CallWithContext(ctx, portalRegistryIface+".Register", 0, portalAppID, map[string]dbus.Variant{}).Err
 
-	// Step 1: CreateSession and await Request.Response containing session_handle.
 	createTok := fmt.Sprintf("vk_create_%d", time.Now().UnixNano())
 	createResults, err := callPortalRequest(ctx, conn, createTok, 10*time.Second, func() (dbus.ObjectPath, error) {
 		createOpts := map[string]dbus.Variant{
@@ -350,7 +361,6 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 		return err
 	}
 
-	// Step 2: BindShortcuts on sessionHandle and verify non-empty bound shortcut IDs.
 	bindTok := fmt.Sprintf("vk_bind_%d", time.Now().UnixNano())
 	shortcutsSpec := defaultWaylandShortcutsSpec()
 	bindResults, err := callPortalRequest(ctx, conn, bindTok, 30*time.Second, func() (dbus.ObjectPath, error) {
@@ -377,7 +387,6 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 		allowedIDs[id] = true
 	}
 
-	// Step 3: Listen for Activated/Deactivated signals scoped to our sessionHandle.
 	if err := conn.AddMatchSignal(
 		dbus.WithMatchInterface(portalShortcutsIface),
 		dbus.WithMatchObjectPath(portalObjectPath),
@@ -399,10 +408,10 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 			case <-ctx.Done():
 				return
 			case sig, ok := <-sigCh:
-				if !ok || sig == nil {
-					return
-				}
-				if len(sig.Body) < 2 {
+				if !ok || sig == nil || len(sig.Body) < 2 {
+					if !ok {
+						return
+					}
 					continue
 				}
 				sigSess, ok1 := sig.Body[0].(dbus.ObjectPath)
@@ -410,17 +419,8 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 				if !ok1 || !ok2 || sigSess != sessionHandle || !allowedIDs[shortcutID] {
 					continue
 				}
-				code := x11KeyRAlt
-				mod := ModAlt
-				if shortcutID == portalShortcutTapID {
-					code = x11KeyRCtrl
-					mod = ModCtrl
-				}
-				switch sig.Name {
-				case portalShortcutsIface + ".Activated":
-					fn(KeyEvent{Kind: KeyModifierDown, Code: code, Mods: mod})
-				case portalShortcutsIface + ".Deactivated":
-					fn(KeyEvent{Kind: KeyModifierUp, Code: code, Mods: 0})
+				if ev, ok := portalEventForSignal(sig.Name, shortcutID); ok {
+					fn(ev)
 				}
 			}
 		}
@@ -496,49 +496,71 @@ func (b *linuxBackend) TypeText(text string) error {
 	return b.PasteText(context.Background(), text)
 }
 
+func hashTextToken(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
+}
+
 func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
 	if b.isWayland {
-		if _, err := exec.LookPath("wl-copy"); err == nil {
-			// Guard non-text clipboard MIME types (images, rich formats) from destructive wipe.
-			if typesOut, err := readCmdStdout("wl-paste", "--list-types"); err == nil && hasNonTextMIME(typesOut) {
-				return ErrClipboardRichContentPreserved
-			}
-			prev, _ := readCmdStdout("wl-paste")
-			if err := writeCmdStdin("wl-copy", text); err != nil {
-				return err
-			}
-			if _, err := exec.LookPath("wtype"); err == nil {
-				_ = exec.Command("wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl").Run()
-			} else if _, err := exec.LookPath("ydotool"); err == nil {
-				_ = exec.Command("ydotool", "key", "29:1", "47:1", "47:0", "29:0").Run()
-			}
-			go func() {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(PasteRestoreDelay):
-				}
-				cur, _ := readCmdStdout("wl-paste")
-				if cur == text {
-					_ = writeCmdStdin("wl-copy", prev)
-				}
-			}()
-			return nil
+		if _, err := exec.LookPath("wl-copy"); err != nil {
+			return errors.New("platform/linux: wl-copy not found on Wayland")
 		}
-		return errors.New("platform/linux: wl-copy not found on Wayland")
+		readCur := func() string {
+			s, _ := readCmdStdout("wl-paste")
+			return s
+		}
+		gen, tok, err := b.clipLease.ExecutePaste(
+			func() uint64 { return hashTextToken(readCur()) },
+			func(needSnapshot bool) (string, uint64, error) {
+				var snap string
+				if needSnapshot {
+					if typesOut, err := readCmdStdout("wl-paste", "--list-types"); err == nil && hasNonTextMIME(typesOut) {
+						return "", 0, ErrClipboardRichContentPreserved
+					}
+					snap = readCur()
+				}
+				if err := writeCmdStdin("wl-copy", text); err != nil {
+					return "", 0, err
+				}
+				return snap, hashTextToken(text), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		if _, err := exec.LookPath("wtype"); err == nil {
+			_ = exec.Command("wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl").Run()
+		} else if _, err := exec.LookPath("ydotool"); err == nil {
+			_ = exec.Command("ydotool", "key", "29:1", "47:1", "47:0", "29:0").Run()
+		}
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(PasteRestoreDelay):
+			}
+			_ = b.clipLease.CompleteRestore(gen, tok, func(expected uint64, orig string) error {
+				if hashTextToken(readCur()) == expected {
+					return writeCmdStdin("wl-copy", orig)
+				}
+				return nil
+			})
+		}()
+		return nil
 	}
 
 	copyBin := ""
 	copyArgs := []string{}
 	pasteBin := ""
 	pasteArgs := []string{}
+	isXclip := false
 	if _, err := exec.LookPath("xclip"); err == nil {
-		if targetsOut, err := readCmdStdout("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"); err == nil && hasNonTextMIME(targetsOut) {
-			return ErrClipboardRichContentPreserved
-		}
+		isXclip = true
 		copyBin, copyArgs = "xclip", []string{"-selection", "clipboard"}
 		pasteBin, pasteArgs = "xclip", []string{"-selection", "clipboard", "-o"}
 	} else if _, err := exec.LookPath("xsel"); err == nil {
@@ -548,8 +570,30 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	if copyBin == "" {
 		return fmt.Errorf("platform/linux: no clipboard tool found (install xclip, xsel, or wl-clipboard)")
 	}
-	prev, _ := readCmdStdout(pasteBin, pasteArgs...)
-	if err := writeCmdStdin(copyBin, text, copyArgs...); err != nil {
+
+	readCur := func() string {
+		s, _ := readCmdStdout(pasteBin, pasteArgs...)
+		return s
+	}
+	gen, tok, err := b.clipLease.ExecutePaste(
+		func() uint64 { return hashTextToken(readCur()) },
+		func(needSnapshot bool) (string, uint64, error) {
+			var snap string
+			if needSnapshot {
+				if isXclip {
+					if targetsOut, err := readCmdStdout("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"); err == nil && hasNonTextMIME(targetsOut) {
+						return "", 0, ErrClipboardRichContentPreserved
+					}
+				}
+				snap = readCur()
+			}
+			if err := writeCmdStdin(copyBin, text, copyArgs...); err != nil {
+				return "", 0, err
+			}
+			return snap, hashTextToken(text), nil
+		},
+	)
+	if err != nil {
 		return err
 	}
 	if _, err := exec.LookPath("xdotool"); err == nil {
@@ -561,10 +605,12 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 			return
 		case <-time.After(PasteRestoreDelay):
 		}
-		cur, _ := readCmdStdout(pasteBin, pasteArgs...)
-		if cur == text {
-			_ = writeCmdStdin(copyBin, prev, copyArgs...)
-		}
+		_ = b.clipLease.CompleteRestore(gen, tok, func(expected uint64, orig string) error {
+			if hashTextToken(readCur()) == expected {
+				return writeCmdStdin(copyBin, orig, copyArgs...)
+			}
+			return nil
+		})
 	}()
 	return nil
 }

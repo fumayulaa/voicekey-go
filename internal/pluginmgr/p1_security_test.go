@@ -9,24 +9,34 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
 
-func TestP1StorePathTraversalAndTamperedRegistryBlocked(t *testing.T) {
+func TestP1StorePathTraversalCaseCollisionAndReservedNamesBlocked(t *testing.T) {
 	dataDir := t.TempDir()
 	store := NewStore(dataDir)
 
 	wasmB := []byte("wasm-ok")
 	sha := ComputeSHA256(wasmB)
-	badMan := vktypes.PluginManifest{
-		ID:      "../outside",
-		Name:    "Evil",
-		Version: "1.0.0",
-		API:     "v1",
-		Kind:    "asr",
-	}
-	if _, err := store.InstallOrUpdate(badMan, wasmB, "local", "v1", sha, true); err == nil {
-		t.Fatal("expected path-traversal manifest ID to be rejected on install")
+
+	for _, unsafeID := range []string{
+		"../outside",
+		"DemoUpper",
+		"DEMO",
+		"con",
+		"nul.json",
+		"com1",
+		"trailingdot.",
+	} {
+		badMan := vktypes.PluginManifest{
+			ID:      unsafeID,
+			Name:    "Unsafe",
+			Version: "1.0.0",
+			API:     "v1",
+			Kind:    "asr",
+		}
+		if _, err := store.InstallOrUpdate(badMan, wasmB, "local", "v1", sha, true); err == nil {
+			t.Fatalf("expected unsafe/non-canonical manifest ID %q to be rejected on install", unsafeID)
+		}
 	}
 
-	// Create a victim directory outside plugins/ and ensure Remove("../victim") refuses to touch it.
 	victim := filepath.Join(dataDir, "victim")
 	if err := os.MkdirAll(victim, 0o700); err != nil {
 		t.Fatal(err)
@@ -42,17 +52,17 @@ func TestP1StorePathTraversalAndTamperedRegistryBlocked(t *testing.T) {
 		t.Fatalf("sentinel file outside plugins root was deleted: %v", err)
 	}
 
-	// Tampered plugins.json with unsafe key must be rejected on Load().
-	tampered := `{"plugins":{"../victim":{"id":"../victim","enabled":true,"sha256":"` + sha + `"}}}`
+	// Tampered plugins.json with uppercase key must be rejected on Load().
+	tampered := `{"plugins":{"Demo":{"id":"Demo","enabled":true,"sha256":"` + sha + `"}}}`
 	if err := os.WriteFile(filepath.Join(dataDir, "plugins.json"), []byte(tampered), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Load(); err == nil {
-		t.Fatal("expected Load() to reject tampered unsafe plugin ID in plugins.json")
+		t.Fatal("expected Load() to reject uppercase/non-canonical plugin key in plugins.json")
 	}
 }
 
-func TestP1CrossOriginSameIDBlockedAndWipesCredentialsWhenForced(t *testing.T) {
+func TestP1CrossOriginReplaceRollbackAndUpdateDirSpoofing(t *testing.T) {
 	dataDir := t.TempDir()
 	store := NewStore(dataDir)
 
@@ -74,41 +84,64 @@ func TestP1CrossOriginSameIDBlockedAndWipesCredentialsWhenForced(t *testing.T) {
 		t.Fatal(err)
 	}
 	kvPath := filepath.Join(dataDir, "plugins", "shared-asr", "kv.json")
-	if err := os.WriteFile(kvPath, []byte(`{"token":"cached"}`), 0o600); err != nil {
+	if err := os.WriteFile(kvPath, []byte(`{"token":"alice-kv"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Different origin with same ID must be rejected by default.
 	wasmB := []byte("publisher-b-wasm")
 	shaB := ComputeSHA256(wasmB)
 	manB := manA
 	manB.Version = "1.0.1"
-	_, err := store.InstallOrUpdate(manB, wasmB, "github:mallory/shared-asr", "v1.0.1", shaB, true)
-	if !errors.Is(err, ErrOriginMismatch) {
+
+	// 1. Different GitHub publisher blocked by default.
+	if _, err := store.InstallOrUpdate(manB, wasmB, "github:mallory/shared-asr", "v1.0.1", shaB, true); !errors.Is(err, ErrOriginMismatch) {
 		t.Fatalf("expected ErrOriginMismatch on cross-origin replacement, got %v", err)
 	}
 
-	// Verify Alice's auth token is still intact after blocked attempt.
-	rf, err := store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rf.Plugins["shared-asr"].Auth != "secret-alice-token" {
-		t.Fatalf("expected auth preserved when replacement blocked, got %q", rf.Plugins["shared-asr"].Auth)
+	// 2. Local directory named "update" MUST NOT bypass origin check.
+	if _, err := store.InstallOrUpdate(manB, wasmB, "update", "update", shaB, true); !errors.Is(err, ErrOriginMismatch) {
+		t.Fatalf("expected local source named 'update' to fail ErrOriginMismatch, got %v", err)
 	}
 
-	// Forced cross-origin replacement succeeds AND wipes Auth, Config, and kv.json.
-	rec, err := store.InstallOrUpdateWithOptions(manB, wasmB, "github:mallory/shared-asr", "v1.0.1", shaB, InstallOptions{
+	// 3. Forced cross-origin replacement A -> B wipes Alice's credentials and kv.json.
+	recB, err := store.InstallOrUpdateWithOptions(manB, wasmB, "github:bob/shared-asr", "v1.0.1", shaB, InstallOptions{
 		AllowPermExpand:    true,
 		AllowOriginReplace: true,
 	})
 	if err != nil {
 		t.Fatalf("expected forced cross-origin replacement to succeed, got %v", err)
 	}
-	if rec.Auth != "" || len(rec.Config) != 0 {
-		t.Fatalf("expected old credentials/config wiped on forced cross-origin replace, got auth=%q cfg=%v", rec.Auth, rec.Config)
+	if recB.Auth != "" || len(recB.Config) != 0 {
+		t.Fatalf("expected Alice credentials wiped on A->B replace, got auth=%q", recB.Auth)
 	}
 	if _, err := os.Stat(kvPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected kv.json wiped on forced cross-origin replace, stat err=%v", err)
+		t.Fatalf("expected Alice kv.json wiped on A->B replace, stat err=%v", err)
+	}
+
+	// 4. Now user logs into B (saving Bob's credentials & KV), then rolls back to A:
+	// Rollback MUST wipe Bob's credentials and kv.json so restored A cannot read Bob's secrets!
+	if err := store.SetAuth("shared-asr", "secret-bob-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kvPath, []byte(`{"token":"bob-kv"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Rollback("shared-asr"); err != nil {
+		t.Fatalf("Rollback failed: %v", err)
+	}
+
+	rf, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := rf.Plugins["shared-asr"]
+	if restored.Auth != "" || len(restored.Config) != 0 {
+		t.Fatalf("expected Bob's credentials wiped on cross-origin rollback to A, got auth=%q cfg=%v", restored.Auth, restored.Config)
+	}
+	if restored.Origin != "github:alice/shared-asr" {
+		t.Fatalf("expected restored origin github:alice/shared-asr, got %q", restored.Origin)
+	}
+	if _, err := os.Stat(kvPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected Bob's kv.json wiped on cross-origin rollback, stat err=%v", err)
 	}
 }

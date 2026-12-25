@@ -9,7 +9,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
 
-func TestP1PathTraversalAndPluginIDValidation(t *testing.T) {
+func TestP1PathTraversalCaseAndReservedPluginIDValidation(t *testing.T) {
 	dir := t.TempDir()
 	badIDs := []string{
 		"",
@@ -22,6 +22,12 @@ func TestP1PathTraversalAndPluginIDValidation(t *testing.T) {
 		"-leading-dash",
 		".hidden",
 		"bad space",
+		"UpperCase",
+		"DEMO",
+		"con",
+		"nul.wasm",
+		"lpt1",
+		"trailing.",
 	}
 	for _, id := range badIDs {
 		if err := ValidatePluginID(id); err == nil {
@@ -37,11 +43,9 @@ func TestP1PathTraversalAndPluginIDValidation(t *testing.T) {
 }
 
 func TestP1AllowedHostsCannotExpandEmptyOrRestrictedHostPolicy(t *testing.T) {
-	// Empty host allowlist must stay empty even if guest self-reports hosts.
 	if got := IntersectAllowedHosts(nil, []string{"evil.example.com"}, false); len(got) != 0 {
 		t.Fatalf("expected empty effective allowlist when host approved none, got %v", got)
 	}
-	// Non-empty host allowlist can only be narrowed, never expanded.
 	got := IntersectAllowedHosts(
 		[]string{"api.good.com", "*.sub.good.com"},
 		[]string{"api.good.com", "us.sub.good.com", "evil.attacker.net", "*.good.com"},
@@ -52,52 +56,82 @@ func TestP1AllowedHostsCannotExpandEmptyOrRestrictedHostPolicy(t *testing.T) {
 	}
 }
 
-// minimalInfiniteLoopWASM builds a tiny valid WASM module with:
-//   - memory (1 page)
-//   - vk_alloc(i32)->i32 returning 16
-//   - vk_dealloc(i32,i32) no-op
-//   - vk_session_start()->i32 containing an infinite loop (loop br 0 end)
 func minimalInfiniteLoopWASM() []byte {
 	return []byte{
 		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-		// Type section (id=1): 3 types
-		// 0: (i32) -> (i32)
-		// 1: (i32, i32) -> ()
-		// 2: () -> (i32)
 		0x01, 0x0f, 0x03,
 		0x60, 0x01, 0x7f, 0x01, 0x7f,
 		0x60, 0x02, 0x7f, 0x7f, 0x00,
 		0x60, 0x00, 0x01, 0x7f,
-		// Function section (id=3): 3 funcs -> types 0, 1, 2
 		0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
-		// Memory section (id=5): 1 memory min=1 page
 		0x05, 0x03, 0x01, 0x00, 0x01,
-		// Export section (id=7): memory, vk_alloc, vk_dealloc, vk_session_start
 		0x07, 0x35, 0x04,
 		0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00,
 		0x08, 'v', 'k', '_', 'a', 'l', 'l', 'o', 'c', 0x00, 0x00,
 		0x0a, 'v', 'k', '_', 'd', 'e', 'a', 'l', 'l', 'o', 'c', 0x00, 0x01,
 		0x10, 'v', 'k', '_', 's', 'e', 's', 's', 'i', 'o', 'n', '_', 's', 't', 'a', 'r', 't', 0x00, 0x02,
-		// Code section (id=10):
 		0x0a, 0x13, 0x03,
-		// func 0 (vk_alloc): i32.const 16; end
 		0x04, 0x00, 0x41, 0x10, 0x0b,
-		// func 1 (vk_dealloc): end
 		0x02, 0x00, 0x0b,
-		// func 2 (vk_session_start): loop (empty) br 0 end; i32.const 0; end
 		0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b,
 	}
 }
 
-func TestP1UnresponsiveGuestHonorsCallerTimeoutAndClose(t *testing.T) {
-	rt, err := NewRuntime(Options{DataDir: t.TempDir()})
+// minimalInfiniteInitializeWASM exports `_initialize` ()->() containing an infinite loop
+// to verify LoadPlugin enforces a hard startup deadline and never hangs on reactor startup.
+func minimalInfiniteInitializeWASM() []byte {
+	return []byte{
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		// Type section: 3 types: 0:(i32)->(i32), 1:(i32,i32)->(), 2:()->()
+		0x01, 0x0e, 0x03,
+		0x60, 0x01, 0x7f, 0x01, 0x7f,
+		0x60, 0x02, 0x7f, 0x7f, 0x00,
+		0x60, 0x00, 0x00,
+		// Function section: 3 funcs -> 0, 1, 2
+		0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+		// Memory section: 1 page
+		0x05, 0x03, 0x01, 0x00, 0x01,
+		// Export section: memory, vk_alloc, vk_dealloc, _initialize
+		0x07, 0x30, 0x04,
+		0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00,
+		0x08, 'v', 'k', '_', 'a', 'l', 'l', 'o', 'c', 0x00, 0x00,
+		0x0a, 'v', 'k', '_', 'd', 'e', 'a', 'l', 'l', 'o', 'c', 0x00, 0x01,
+		0x0b, '_', 'i', 'n', 'i', 't', 'i', 'a', 'l', 'i', 'z', 'e', 0x00, 0x02,
+		// Code section:
+		0x0a, 0x11, 0x03,
+		0x04, 0x00, 0x41, 0x10, 0x0b,
+		0x02, 0x00, 0x0b,
+		// func 2 (_initialize): loop (empty) br 0 end; end
+		0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+	}
+}
+
+func TestP1UnresponsiveGuestHonorsStartupAndCallerTimeoutAndClose(t *testing.T) {
+	rt, err := NewRuntime(Options{
+		DataDir:     t.TempDir(),
+		LoadTimeout: 120 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close(context.Background())
 
-	wasmBytes := minimalInfiniteLoopWASM()
-	prov, err := rt.LoadPlugin(context.Background(), wasmBytes, vktypes.PluginManifest{ID: "hangplug", Name: "Hang", Version: "1.0.0", API: "v1", Kind: "asr"})
+	// 1. Infinite loop inside _initialize must time out cleanly even with context.Background().
+	t0 := time.Now()
+	_, err = rt.LoadPlugin(context.Background(), minimalInfiniteInitializeWASM(), vktypes.PluginManifest{
+		ID: "hanginit", Name: "HangInit", Version: "1.0.0", API: "v1", Kind: "asr",
+	})
+	if err == nil {
+		t.Fatal("expected LoadPlugin to fail on infinite-loop _initialize")
+	}
+	if time.Since(t0) > 2*time.Second {
+		t.Fatalf("LoadPlugin took too long to abort _initialize hang: %v", time.Since(t0))
+	}
+
+	// 2. Infinite loop inside vk_session_start must honor caller deadline and non-hanging Close().
+	prov, err := rt.LoadPlugin(context.Background(), minimalInfiniteLoopWASM(), vktypes.PluginManifest{
+		ID: "hangplug", Name: "Hang", Version: "1.0.0", API: "v1", Kind: "asr",
+	})
 	if err != nil {
 		t.Fatalf("LoadPlugin failed: %v", err)
 	}
@@ -114,10 +148,9 @@ func TestP1UnresponsiveGuestHonorsCallerTimeoutAndClose(t *testing.T) {
 		closeDone <- prov.Close()
 	}()
 	select {
-	case err := <-closeDone:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			// non-hang completion is what matters
-			_ = err
+	case cerr := <-closeDone:
+		if cerr != nil && !errors.Is(cerr, context.Canceled) {
+			_ = cerr
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close() hung on unresponsive WASM guest")

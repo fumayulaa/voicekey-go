@@ -32,7 +32,6 @@ func TestBaiduRejectsRawPCMAndZeroFinalRange(t *testing.T) {
 	}
 	defer sess.Cancel()
 
-	// 640B raw PCM16 pretending to be RawBytes must be rejected.
 	if err := sess.PushFrame(context.Background(), vktypes.EncodedFrame{
 		RawBytes:   make([]byte, 640),
 		FinalRange: 0,
@@ -40,7 +39,6 @@ func TestBaiduRejectsRawPCMAndZeroFinalRange(t *testing.T) {
 		t.Fatal("expected PushFrame to reject 640B raw PCM16 with FinalRange=0")
 	}
 
-	// 80B packet with zero FinalRange must also be rejected.
 	if err := sess.PushFrame(context.Background(), vktypes.EncodedFrame{
 		RawBytes:   make([]byte, 80),
 		FinalRange: 0,
@@ -48,12 +46,67 @@ func TestBaiduRejectsRawPCMAndZeroFinalRange(t *testing.T) {
 		t.Fatal("expected PushFrame to reject FinalRange=0")
 	}
 
-	// Genuine 80B CBR Opus packet with non-zero FinalRange succeeds.
 	if err := sess.PushFrame(context.Background(), vktypes.EncodedFrame{
 		RawBytes:   make([]byte, 80),
 		FinalRange: 0x9ABCDEF0,
 	}); err != nil {
 		t.Fatalf("expected valid 80B CBR frame to succeed, got %v", err)
+	}
+}
+
+func TestBaiduBlockedPipeCancelDoesNotDeadlock(t *testing.T) {
+	unblockServer := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Intentionally do NOT read r.Body so io.Pipe / chunked upload stalls!
+		<-unblockServer
+	}))
+	defer func() {
+		close(unblockServer)
+		srv.Close()
+	}()
+
+	p := NewBaiduProvider(t.TempDir())
+	p.BaseURL = srv.URL
+	sess, err := p.StartSession(context.Background(), "b-stall", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pushDone := make(chan error, 1)
+	go func() {
+		// Push enough 8-frame batches to fill HTTP/pipe buffers and block pw.Write.
+		for i := 0; i < 512; i++ {
+			if err := sess.PushFrame(context.Background(), vktypes.EncodedFrame{
+				RawBytes:   make([]byte, 80),
+				FinalRange: 0x11223344,
+			}); err != nil {
+				pushDone <- err
+				return
+			}
+		}
+		pushDone <- sess.Finish(context.Background())
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	cancelDone := make(chan error, 1)
+	go func() {
+		cancelDone <- sess.Cancel()
+	}()
+
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel() returned unexpected error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Cancel() deadlocked while PushFrame/pw.Write was blocked")
+	}
+
+	select {
+	case <-pushDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked PushFrame/Finish goroutine did not unblock after Cancel()")
 	}
 }
 

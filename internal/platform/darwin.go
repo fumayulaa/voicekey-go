@@ -46,6 +46,7 @@ const (
 	macKeyDown   uint16 = 125
 
 	cfStringEncodingUTF8 uint32 = 0x08000100
+	kAXValueCFRangeType  int32  = 4
 	maxMacPasteboardSnap int    = 32 * 1024 * 1024
 
 	// CoreAudio property selectors (FourCC big-endian).
@@ -63,6 +64,11 @@ type audioObjectPropertyAddress struct {
 	selector uint32
 	scope    uint32
 	element  uint32
+}
+
+type macCFRange struct {
+	location int
+	length   int
 }
 
 type macPasteboardRep struct {
@@ -98,6 +104,7 @@ type darwinSymbols struct {
 	cfRunLoopRun                  func()
 	cfRunLoopStop                 func(rl uintptr)
 	cfRelease                     func(ref uintptr)
+	cfHash                        func(ref uintptr) uintptr
 	cfStringCreateWithCString     func(alloc uintptr, cStr string, encoding uint32) uintptr
 	cfStringGetLength             func(str uintptr) int
 	cfStringGetCString            func(str uintptr, buf *byte, bufSize int, encoding uint32) bool
@@ -107,8 +114,11 @@ type darwinSymbols struct {
 	kCFRunLoopCommonModes         uintptr
 
 	// Accessibility / Carbon
-	axIsProcessTrusted        func() bool
-	isSecureEventInputEnabled func() bool
+	axIsProcessTrusted             func() bool
+	axUIElementCreateSystemWide    func() uintptr
+	axUIElementCopyAttributeValue  func(elem uintptr, attr uintptr, value *uintptr) int32
+	axValueGetValue                func(val uintptr, valType int32, outPtr uintptr) bool
+	isSecureEventInputEnabled      func() bool
 
 	// ObjC runtime (AppKit NSPasteboard + NSWorkspace + NSRunningApplication)
 	objcGetClass           func(name string) uintptr
@@ -127,7 +137,6 @@ type darwinSymbols struct {
 var (
 	macSym darwinSymbols
 
-	// Package-level singleton callback: purego.NewCallback must NEVER be allocated per call.
 	darwinTapCallbackOnce sync.Once
 	darwinTapCallbackPtr  uintptr
 	darwinActiveTap       atomic.Uintptr
@@ -237,6 +246,9 @@ func (s *darwinSymbols) load() error {
 		purego.RegisterLibFunc(&s.cgEventPost, appServices, "CGEventPost")
 		purego.RegisterLibFunc(&s.cgEventSourceCreate, appServices, "CGEventSourceCreate")
 		purego.RegisterLibFunc(&s.axIsProcessTrusted, appServices, "AXIsProcessTrusted")
+		purego.RegisterLibFunc(&s.axUIElementCreateSystemWide, appServices, "AXUIElementCreateSystemWide")
+		purego.RegisterLibFunc(&s.axUIElementCopyAttributeValue, appServices, "AXUIElementCopyAttributeValue")
+		purego.RegisterLibFunc(&s.axValueGetValue, appServices, "AXValueGetValue")
 
 		purego.RegisterLibFunc(&s.cfMachPortCreateRunLoopSource, coreFoundation, "CFMachPortCreateRunLoopSource")
 		purego.RegisterLibFunc(&s.cfRunLoopGetCurrent, coreFoundation, "CFRunLoopGetCurrent")
@@ -244,6 +256,7 @@ func (s *darwinSymbols) load() error {
 		purego.RegisterLibFunc(&s.cfRunLoopRun, coreFoundation, "CFRunLoopRun")
 		purego.RegisterLibFunc(&s.cfRunLoopStop, coreFoundation, "CFRunLoopStop")
 		purego.RegisterLibFunc(&s.cfRelease, coreFoundation, "CFRelease")
+		purego.RegisterLibFunc(&s.cfHash, coreFoundation, "CFHash")
 		purego.RegisterLibFunc(&s.cfStringCreateWithCString, coreFoundation, "CFStringCreateWithCString")
 		purego.RegisterLibFunc(&s.cfStringGetLength, coreFoundation, "CFStringGetLength")
 		purego.RegisterLibFunc(&s.cfStringGetCString, coreFoundation, "CFStringGetCString")
@@ -321,9 +334,10 @@ func utf16UnitsToString(u []uint16) string {
 }
 
 type darwinBackend struct {
-	mu      sync.Mutex
-	runLoop uintptr
-	vol     *darwinVolumeBackend
+	mu        sync.Mutex
+	runLoop   uintptr
+	vol       *darwinVolumeBackend
+	clipLease ClipboardLease[[]macPasteboardItemSnap]
 }
 
 func newPlatformBackend() Backend {
@@ -477,14 +491,27 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 	if pb == 0 {
 		return errors.New("platform/darwin: NSPasteboard generalPasteboard returned nil")
 	}
-	saved, err := macPasteboardSnapshot(pb)
+
+	leaseGen, afterWrite, err := b.clipLease.ExecutePaste(
+		func() uint64 { return uint64(macPasteboardChangeCount(pb)) },
+		func(needSnapshot bool) ([]macPasteboardItemSnap, uint64, error) {
+			var saved []macPasteboardItemSnap
+			if needSnapshot {
+				var serr error
+				saved, serr = macPasteboardSnapshot(pb)
+				if serr != nil {
+					return nil, 0, serr
+				}
+			}
+			if werr := macPasteboardWriteString(pb, text); werr != nil {
+				return nil, 0, werr
+			}
+			return saved, uint64(macPasteboardChangeCount(pb)), nil
+		},
+	)
 	if err != nil {
 		return err
 	}
-	if err := macPasteboardWriteString(pb, text); err != nil {
-		return err
-	}
-	afterWrite := macPasteboardChangeCount(pb)
 
 	b.postKey(macKeyV, true, cgFlagCmd)
 	b.postKey(macKeyV, false, cgFlagCmd)
@@ -495,12 +522,15 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 			return
 		case <-time.After(PasteRestoreDelay):
 		}
-		restorePool := macSym.objcAutoreleasePoolPsh()
-		defer macSym.objcAutoreleasePoolPop(restorePool)
-		p := macPasteboardGeneral()
-		if p != 0 && macPasteboardChangeCount(p) == afterWrite {
-			_ = macPasteboardRestore(p, saved)
-		}
+		_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
+			restorePool := macSym.objcAutoreleasePoolPsh()
+			defer macSym.objcAutoreleasePoolPop(restorePool)
+			p := macPasteboardGeneral()
+			if p == 0 || uint64(macPasteboardChangeCount(p)) != expected {
+				return nil
+			}
+			return macPasteboardRestore(p, orig)
+		})
 	}()
 	return nil
 }
@@ -553,9 +583,6 @@ func macPasteboardChangeCount(pb uintptr) int {
 	return int(macObjcCall0(pb, macSym.selRegisterName("changeCount")))
 }
 
-// macPasteboardSnapshot captures all NSPasteboardItems and all UTI data representations
-// before clearContents. If an item contains promised/non-materializable data or exceeds the
-// safe snapshot budget, it returns ErrClipboardRichContentPreserved so clearContents is NOT called.
 func macPasteboardSnapshot(pb uintptr) ([]macPasteboardItemSnap, error) {
 	itemsArr := macObjcCall0(pb, macSym.selRegisterName("pasteboardItems"))
 	if itemsArr == 0 {
@@ -733,11 +760,45 @@ func (b *darwinBackend) FrontApplication() FrontApp {
 	pid := int(int32(macObjcCall0(app, macSym.selRegisterName("processIdentifier"))))
 	bundleID := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("bundleIdentifier")))
 	name := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("localizedName")))
-	return FrontApp{
+
+	out := FrontApp{
 		Name:     name,
 		BundleID: bundleID,
 		PID:      pid,
 	}
+
+	// Query Accessibility focused UI element and selected text range so intra-window
+	// field switches or cursor moves are detected reliably before destructive backspaces.
+	if macSym.axIsProcessTrusted() && macSym.axUIElementCreateSystemWide != nil {
+		sysElem := macSym.axUIElementCreateSystemWide()
+		if sysElem != 0 {
+			defer macSym.cfRelease(sysElem)
+			attrFocus := macSym.cfStringCreateWithCString(0, "AXFocusedUIElement", cfStringEncodingUTF8)
+			if attrFocus != 0 {
+				defer macSym.cfRelease(attrFocus)
+				var focusedElem uintptr
+				if macSym.axUIElementCopyAttributeValue(sysElem, attrFocus, &focusedElem) == 0 && focusedElem != 0 {
+					defer macSym.cfRelease(focusedElem)
+					out.FocusHandle = macSym.cfHash(focusedElem)
+					attrRange := macSym.cfStringCreateWithCString(0, "AXSelectedTextRange", cfStringEncodingUTF8)
+					if attrRange != 0 {
+						defer macSym.cfRelease(attrRange)
+						var rangeVal uintptr
+						if macSym.axUIElementCopyAttributeValue(focusedElem, attrRange, &rangeVal) == 0 && rangeVal != 0 {
+							defer macSym.cfRelease(rangeVal)
+							var cfr macCFRange
+							if macSym.axValueGetValue(rangeVal, kAXValueCFRangeType, uintptr(unsafe.Pointer(&cfr))) && cfr.location >= 0 && cfr.length >= 0 {
+								out.CaretStart = cfr.location
+								out.CaretEnd = cfr.location + cfr.length
+								out.HasCaret = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (b *darwinBackend) RestoreFrontApp(app FrontApp) error {
@@ -758,7 +819,6 @@ func (b *darwinBackend) RestoreFrontApp(app FrontApp) error {
 	if runApp == 0 {
 		return nil
 	}
-	// NSApplicationActivateIgnoringOtherApps = 1 << 1
 	macObjcCall1(runApp, macSym.selRegisterName("activateWithOptions:"), 2)
 	return nil
 }
@@ -902,7 +962,6 @@ func (v *darwinVolumeBackend) Write(desired, expected OutputVolumeSnapshot) (Out
 	return v.Snapshot(desired)
 }
 
-// Keycode metadata for macOS virtual keycodes.
 var macModifiers = map[uint32]struct {
 	flag uint8
 	name string

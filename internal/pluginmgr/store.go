@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -20,43 +21,64 @@ var (
 	ErrOriginMismatch = errors.New("pluginmgr: cross-origin plugin replacement blocked")
 )
 
-// ValidatePluginID enforces safe single-component plugin identifiers and blocks traversal.
+// ValidatePluginID enforces canonical lowercase single-component plugin identifiers,
+// preventing path traversal and case-insensitive filesystem collisions on macOS/Windows.
 func ValidatePluginID(id string) error {
 	return wasmhost.ValidatePluginID(id)
 }
 
-// NormalizePluginOrigin canonicalizes a plugin's installation source/publisher identity
-// so cross-origin replacements with the same manifest ID can be detected reliably.
-func NormalizePluginOrigin(source, sourceURL string) string {
-	s := strings.TrimSpace(source)
-	if strings.HasPrefix(strings.ToLower(s), "github:") {
-		return "github:" + strings.ToLower(strings.TrimPrefix(strings.ToLower(s), "github:"))
+// PluginOrigin is a structured, typed publisher/source identity (never spoofable by special strings).
+type PluginOrigin struct {
+	Kind    string `json:"kind"`    // "github" | "local" | "url" | "test"
+	Locator string `json:"locator"` // normalized repo, canonical path, or URL
+}
+
+func (o PluginOrigin) IsZero() bool {
+	return o.Kind == "" || o.Locator == ""
+}
+
+func (o PluginOrigin) String() string {
+	if o.IsZero() {
+		return ""
 	}
-	if strings.HasPrefix(strings.ToLower(s), "https://github.com/") {
-		repo := strings.Trim(strings.TrimPrefix(strings.ToLower(s), "https://github.com/"), "/")
+	return o.Kind + ":" + o.Locator
+}
+
+func (o PluginOrigin) Equal(other PluginOrigin) bool {
+	return !o.IsZero() && o.Kind == other.Kind && o.Locator == other.Locator
+}
+
+// ParsePluginOrigin resolves a source argument and optional manifest SourceURL into a typed PluginOrigin.
+func ParsePluginOrigin(source, sourceURL string) PluginOrigin {
+	s := strings.TrimSpace(source)
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "github:") {
+		repo := strings.Trim(strings.TrimPrefix(lower, "github:"), "/")
+		return PluginOrigin{Kind: "github", Locator: repo}
+	}
+	if strings.HasPrefix(lower, "https://github.com/") {
+		repo := strings.Trim(strings.TrimPrefix(lower, "https://github.com/"), "/")
 		parts := strings.Split(repo, "/")
 		if len(parts) >= 2 {
-			return "github:" + parts[0] + "/" + parts[1]
+			return PluginOrigin{Kind: "github", Locator: parts[0] + "/" + parts[1]}
 		}
 	}
-	if s != "" && !filepath.IsAbs(s) && !strings.HasPrefix(s, ".") && strings.Count(s, "/") == 1 && !strings.Contains(s, "\\") {
-		if st, err := os.Stat(s); err != nil || !st.IsDir() {
-			return "github:" + strings.ToLower(s)
-		}
-	}
-	if s != "" && s != "local" && s != "update" {
-		if abs, err := filepath.Abs(filepath.Clean(s)); err == nil {
-			return "local:" + abs
-		}
-		return "source:" + s
-	}
-	if u := strings.TrimSpace(sourceURL); u != "" {
-		return "url:" + strings.ToLower(strings.TrimRight(u, "/"))
+	if s == "local" {
+		return PluginOrigin{Kind: "test", Locator: "local"}
 	}
 	if s != "" {
-		return "source:" + s
+		if abs, err := filepath.Abs(filepath.Clean(s)); err == nil {
+			loc := filepath.ToSlash(abs)
+			if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+				loc = strings.ToLower(loc)
+			}
+			return PluginOrigin{Kind: "local", Locator: loc}
+		}
 	}
-	return "unknown"
+	if u := strings.TrimSpace(sourceURL); u != "" {
+		return PluginOrigin{Kind: "url", Locator: strings.ToLower(strings.TrimRight(u, "/"))}
+	}
+	return PluginOrigin{}
 }
 
 // InstallOptions controls permission expansion and cross-origin replacement policies.
@@ -70,6 +92,7 @@ type PluginRecord struct {
 	ID          string                 `json:"id"`
 	Enabled     bool                   `json:"enabled"`
 	Source      string                 `json:"source,omitempty"`
+	OriginInfo  PluginOrigin           `json:"origin_info"`
 	Origin      string                 `json:"origin,omitempty"`
 	Ref         string                 `json:"ref,omitempty"`
 	SHA256      string                 `json:"sha256"`
@@ -78,6 +101,24 @@ type PluginRecord struct {
 	Auth        string                 `json:"auth,omitempty"`
 	InstalledAt time.Time              `json:"installed_at"`
 	UpdatedAt   time.Time              `json:"updated_at"`
+}
+
+func (r PluginRecord) resolvedOrigin() PluginOrigin {
+	if !r.OriginInfo.IsZero() {
+		return r.OriginInfo
+	}
+	if strings.Contains(r.Origin, ":") {
+		parts := strings.SplitN(r.Origin, ":", 2)
+		return PluginOrigin{Kind: parts[0], Locator: parts[1]}
+	}
+	return ParsePluginOrigin(r.Source, r.Manifest.SourceURL)
+}
+
+type backupMeta struct {
+	ID         string       `json:"id"`
+	OriginInfo PluginOrigin `json:"origin_info"`
+	Source     string       `json:"source,omitempty"`
+	Ref        string       `json:"ref,omitempty"`
 }
 
 // RegistryFile is persisted atomically at <dataDir>/plugins.json (mode 0600).
@@ -151,6 +192,13 @@ func VerifySHA256(wasmBytes []byte, expectedHex string) error {
 	return nil
 }
 
+func removeFileFailClosed(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("pluginmgr: failed wiping sensitive state %q: %w", path, err)
+	}
+	return nil
+}
+
 // Store manages <dataDir>/plugins.json, .prev/ atomic backups, and WASM integrity checks.
 type Store struct {
 	DataDir string
@@ -196,7 +244,7 @@ func (s *Store) PluginDir(id string) string {
 	return filepath.Join(s.DataDir, "plugins", ".invalid")
 }
 
-// Load reads <dataDir>/plugins.json under the cross-process lock and rejects unsafe records.
+// Load reads <dataDir>/plugins.json under the cross-process lock and rejects unsafe or colliding records.
 func (s *Store) Load() (RegistryFile, error) {
 	var rf RegistryFile
 	err := withFileLock(s.DataDir, func() error {
@@ -225,10 +273,16 @@ func (s *Store) loadUnlocked() (RegistryFile, error) {
 	if rf.Plugins == nil {
 		rf.Plugins = make(map[string]PluginRecord)
 	}
+	seenFolded := make(map[string]string, len(rf.Plugins))
 	for k, rec := range rf.Plugins {
 		if err := ValidatePluginID(k); err != nil {
 			return RegistryFile{}, fmt.Errorf("unsafe plugin key %q in plugins.json: %w", k, err)
 		}
+		folded := strings.ToLower(k)
+		if prevKey, dup := seenFolded[folded]; dup && prevKey != k {
+			return RegistryFile{}, fmt.Errorf("case-colliding plugin keys %q and %q in plugins.json", prevKey, k)
+		}
+		seenFolded[folded] = k
 		if rec.ID != "" && rec.ID != k {
 			return RegistryFile{}, fmt.Errorf("mismatched plugin record id %q for key %q", rec.ID, k)
 		}
@@ -258,7 +312,7 @@ func (s *Store) saveUnlocked(rf RegistryFile) error {
 	return os.Rename(tmp, s.registryPath())
 }
 
-// InstallOrUpdate verifies SHA-256, checks DiffPermissions and publisher origin on updates,
+// InstallOrUpdate verifies SHA-256, checks DiffPermissions and typed publisher origin on updates,
 // backs up to .prev/, and atomically saves. Cross-origin replacements are rejected by default.
 func (s *Store) InstallOrUpdate(manifest vktypes.PluginManifest, wasmBytes []byte, source, ref string, expectedSHA string, allowPermExpand bool) (PluginRecord, error) {
 	return s.InstallOrUpdateWithOptions(manifest, wasmBytes, source, ref, expectedSHA, InstallOptions{
@@ -280,7 +334,10 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 		return PluginRecord{}, err
 	}
 	manifest.SHA256 = strings.ToLower(strings.TrimSpace(expectedSHA))
-	newOrigin := NormalizePluginOrigin(source, manifest.SourceURL)
+	newOrigin := ParsePluginOrigin(source, manifest.SourceURL)
+	if newOrigin.IsZero() {
+		return PluginRecord{}, errors.New("pluginmgr: non-empty verifiable plugin source origin is required")
+	}
 
 	var rec PluginRecord
 	err = withFileLock(s.DataDir, func() error {
@@ -294,20 +351,11 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 		enabled := true
 
 		if old, exists := rf.Plugins[manifest.ID]; exists {
-			oldOrigin := old.Origin
-			if oldOrigin == "" {
-				oldOrigin = NormalizePluginOrigin(old.Source, old.Manifest.SourceURL)
-			}
-			// An explicit "update" invocation from the same workspace keeps the existing origin
-			// only when source is "update"; otherwise cross-origin replacements are rejected unless forced.
-			effectiveNewOrigin := newOrigin
-			if source == "update" && oldOrigin != "" {
-				effectiveNewOrigin = oldOrigin
-			}
-			originChanged := oldOrigin != "" && oldOrigin != "unknown" && effectiveNewOrigin != oldOrigin
+			oldOrigin := old.resolvedOrigin()
+			originChanged := !oldOrigin.Equal(newOrigin)
 			if originChanged && !opts.AllowOriginReplace {
 				return fmt.Errorf("%w: plugin %q already installed from %s (new source %s); remove first or pass --force-replace-origin",
-					ErrOriginMismatch, manifest.ID, oldOrigin, effectiveNewOrigin)
+					ErrOriginMismatch, manifest.ID, oldOrigin.String(), newOrigin.String())
 			}
 
 			diff := DiffPermissions(old.Manifest, manifest)
@@ -315,20 +363,21 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 				return fmt.Errorf("pluginmgr: permission expansion blocked (added_hosts=%v, auth_changed=%v, added_cookies=%v)",
 					diff.AddedHosts, diff.AuthTypeChanged, diff.AddedCookies)
 			}
-			if err := s.backupPrev(manifest.ID); err != nil {
+			if err := s.backupPrev(manifest.ID, old); err != nil {
 				return fmt.Errorf("backup previous plugin: %w", err)
 			}
 
 			if originChanged || diff.AuthTypeChanged {
-				// Never let a new publisher or changed auth scheme inherit old credentials, config, or KV data.
+				// Fail-closed wipe of KV store and credentials so new publisher code never reads prior secrets.
+				if err := removeFileFailClosed(filepath.Join(dir, "kv.json")); err != nil {
+					return err
+				}
 				inheritedConfig = nil
 				inheritedAuth = ""
-				_ = os.Remove(filepath.Join(dir, "kv.json"))
 			} else {
 				inheritedConfig = old.Config
 				inheritedAuth = old.Auth
 			}
-			newOrigin = effectiveNewOrigin
 			if !old.InstalledAt.IsZero() {
 				installedAt = old.InstalledAt
 			}
@@ -364,7 +413,8 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 			ID:          manifest.ID,
 			Enabled:     enabled,
 			Source:      source,
-			Origin:      newOrigin,
+			OriginInfo:  newOrigin,
+			Origin:      newOrigin.String(),
 			Ref:         ref,
 			SHA256:      manifest.SHA256,
 			Manifest:    manifest,
@@ -379,7 +429,7 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 	return rec, err
 }
 
-func (s *Store) backupPrev(id string) error {
+func (s *Store) backupPrev(id string, oldRec PluginRecord) error {
 	src, err := s.pluginDirChecked(id)
 	if err != nil {
 		return err
@@ -407,10 +457,22 @@ func (s *Store) backupPrev(id string) error {
 			return err
 		}
 	}
-	return nil
+	meta := backupMeta{
+		ID:         id,
+		OriginInfo: oldRec.resolvedOrigin(),
+		Source:     oldRec.Source,
+		Ref:        oldRec.Ref,
+	}
+	mb, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dst, "origin.json"), mb, 0o600)
 }
 
 // Rollback restores the single-generation .prev/<id>/ backup into plugins/<id>/.
+// If the rollback crosses publisher origins (e.g. after --force-replace-origin A -> B, then Rollback to A)
+// or changes auth schemes, Rollback wipes B's Auth, Config, and kv.json fail-closed before restoring A.
 func (s *Store) Rollback(id string) error {
 	prev, err := s.prevDirChecked(id)
 	if err != nil {
@@ -436,6 +498,39 @@ func (s *Store) Rollback(id string) error {
 		if man.ID != id {
 			return fmt.Errorf("backup manifest id %q does not match %q", man.ID, id)
 		}
+		var meta backupMeta
+		if metaB, merr := os.ReadFile(filepath.Join(prev, "origin.json")); merr == nil {
+			_ = json.Unmarshal(metaB, &meta)
+		}
+
+		rf, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		curRec, hasRec := rf.Plugins[id]
+		if hasRec {
+			curOrigin := curRec.resolvedOrigin()
+			crossOrigin := meta.OriginInfo.IsZero() || !meta.OriginInfo.Equal(curOrigin)
+			authChanged := !strings.EqualFold(man.Auth.Type, curRec.Manifest.Auth.Type)
+			if crossOrigin || authChanged {
+				if err := removeFileFailClosed(filepath.Join(cur, "kv.json")); err != nil {
+					return err
+				}
+				curRec.Auth = ""
+				curRec.Config = nil
+			}
+			if !meta.OriginInfo.IsZero() {
+				curRec.OriginInfo = meta.OriginInfo
+				curRec.Origin = meta.OriginInfo.String()
+			}
+			if meta.Source != "" {
+				curRec.Source = meta.Source
+			}
+			if meta.Ref != "" {
+				curRec.Ref = meta.Ref
+			}
+		}
+
 		if err := os.MkdirAll(cur, 0o700); err != nil {
 			return err
 		}
@@ -445,15 +540,11 @@ func (s *Store) Rollback(id string) error {
 		if err := os.WriteFile(filepath.Join(cur, "manifest.json"), manB, 0o600); err != nil {
 			return err
 		}
-		rf, err := s.loadUnlocked()
-		if err != nil {
-			return err
-		}
-		if rec, ok := rf.Plugins[id]; ok {
-			rec.Manifest = man
-			rec.SHA256 = ComputeSHA256(wasmB)
-			rec.UpdatedAt = time.Now().UTC()
-			rf.Plugins[id] = rec
+		if hasRec {
+			curRec.Manifest = man
+			curRec.SHA256 = ComputeSHA256(wasmB)
+			curRec.UpdatedAt = time.Now().UTC()
+			rf.Plugins[id] = curRec
 			return s.saveUnlocked(rf)
 		}
 		return nil

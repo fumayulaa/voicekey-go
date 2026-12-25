@@ -35,7 +35,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.1"
+const AppVersion = "1.0.2"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -482,7 +482,9 @@ func runDesktopApp(args []string) error {
 				if err != nil {
 					continue
 				}
-				pp, err := wasmRT.LoadPlugin(appCtx, wasmBytes, verifiedM)
+				loadCtx, loadCancel := context.WithTimeout(appCtx, 5*time.Second)
+				pp, err := wasmRT.LoadPlugin(loadCtx, wasmBytes, verifiedM)
+				loadCancel()
 				if err != nil {
 					continue
 				}

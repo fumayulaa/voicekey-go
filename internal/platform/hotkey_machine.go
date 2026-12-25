@@ -136,7 +136,6 @@ func ResolveHoldKeyCode(holdID string) (uint32, bool) {
 			return k.Code, true
 		}
 	}
-	// Fallback cross-platform meta alias (rcmd <-> rwin <-> rsuper).
 	if norm == "rcmd" || norm == "rwin" || norm == "rsuper" {
 		for _, k := range keys {
 			switch strings.ToLower(k.ID) {
@@ -182,8 +181,6 @@ func ResolveHotkeyConfig(holdID string, holdCombo *Combo, tap *Shortcut) HotkeyC
 
 	if tap != nil && tap.Code != 0 {
 		t := *tap
-		// If settings.json carries Windows default 0xA3 on Linux (where X11 Right Ctrl is 105),
-		// translate standalone modifier defaults that aren't valid modifiers on the current OS.
 		if t.Mods == 0 {
 			if _, _, ok := LookupModifier(t.Code); !ok && !IsFunctionKey(t.Code) {
 				if def := defaultTapShortcut(); def != nil {
@@ -229,7 +226,7 @@ func ValidHold(codes []uint32) bool {
 type HotkeyMachine struct {
 	mu           sync.Mutex
 	cfg          HotkeyConfig
-	swallowMods  bool // true on Windows where swallowed modifiers are replayed on short tap/cancel
+	swallowMods  bool
 	replayKey    func(code uint32, down bool)
 	emit         func(HotEvent)
 	nowFn        func() time.Time
@@ -240,6 +237,7 @@ type HotkeyMachine struct {
 	paused       atomic.Bool
 	downCode     uint32
 	hasDown      bool
+	portalHold   bool
 	swallowed    uint32
 	hasSwallowed bool
 	pressedAt    time.Time
@@ -294,6 +292,7 @@ func (m *HotkeyMachine) SetConfig(cfg HotkeyConfig) {
 	m.mu.Lock()
 	m.cfg = cfg
 	m.hasDown = false
+	m.portalHold = false
 	m.active = false
 	m.chordOn = false
 	m.chordActive = false
@@ -348,7 +347,7 @@ func (m *HotkeyMachine) replay(code uint32, down bool) {
 
 // Handle processes a single KeyEvent and returns true if it should be swallowed.
 func (m *HotkeyMachine) Handle(e KeyEvent) bool {
-	if m.recording.Load() {
+	if m.recording.Load() && e.Kind != KeyPortalHoldDown && e.Kind != KeyPortalHoldUp && e.Kind != KeyPortalTap {
 		m.mu.Lock()
 		var out bool
 		if m.recordHold.Load() {
@@ -404,6 +403,46 @@ func (m *HotkeyMachine) handleLocked(
 	emit func(HotEvent),
 	replay func(uint32, bool),
 ) bool {
+	// Direct logical events from Wayland XDG GlobalShortcuts Portal (independent of physical keycodes).
+	switch e.Kind {
+	case KeyPortalTap:
+		emit(HotEvent{Kind: HotTap})
+		return true
+	case KeyPortalHoldDown:
+		if !m.portalHold {
+			m.portalHold = true
+			m.pressedAt = m.nowFn()
+			m.cancelled = false
+			m.gen++
+			gen := m.gen
+			emit(HotEvent{Kind: HotPress})
+			m.scheduleFn(TapThreshold, func() {
+				m.mu.Lock()
+				fire := m.gen == gen && m.portalHold && !m.cancelled
+				if fire {
+					m.active = true
+				}
+				m.mu.Unlock()
+				if fire {
+					m.send(HotEvent{Kind: HotLongPress})
+				}
+			})
+		}
+		return true
+	case KeyPortalHoldUp:
+		if m.portalHold {
+			m.portalHold = false
+			m.gen++
+			if m.active {
+				m.active = false
+				emit(HotEvent{Kind: HotRelease})
+			} else {
+				emit(HotEvent{Kind: HotCancel})
+			}
+		}
+		return true
+	}
+
 	if m.cfg.Chord != nil {
 		if m.handleChordLocked(m.cfg.Chord, e, emit, replay) {
 			return true

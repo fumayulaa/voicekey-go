@@ -19,29 +19,45 @@ var (
 	ErrKVValueTooLarge = errors.New("kv value exceeds 64 KiB limit")
 	ErrKVTotalTooLarge = errors.New("kv store exceeds 1 MiB per-plugin limit")
 	ErrInvalidPluginID = errors.New("wasmhost: invalid plugin id")
+
+	windowsReservedNames = map[string]bool{
+		"con": true, "prn": true, "aux": true, "nul": true,
+		"com1": true, "com2": true, "com3": true, "com4": true, "com5": true,
+		"com6": true, "com7": true, "com8": true, "com9": true,
+		"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true,
+		"lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
+	}
 )
 
-// ValidatePluginID enforces that a plugin identifier is a safe single-component slug
-// ([a-zA-Z0-9][a-zA-Z0-9._-]{0,63}, with no path separators, traversal segments, or NUL bytes).
+// ValidatePluginID enforces a canonical lowercase single-component plugin slug
+// (^[a-z0-9][a-z0-9._-]{0,63}$, no trailing dot, no "..", and no Windows reserved device names)
+// so case-insensitive filesystems (macOS APFS, Windows NTFS) can never collide two distinct IDs.
 func ValidatePluginID(id string) error {
 	if len(id) == 0 || len(id) > 64 {
 		return fmt.Errorf("%w: %q (length must be 1..64)", ErrInvalidPluginID, id)
 	}
-	if id == "." || id == ".." || strings.Contains(id, "..") {
+	if id == "." || id == ".." || strings.Contains(id, "..") || strings.HasSuffix(id, ".") {
 		return fmt.Errorf("%w: %q", ErrInvalidPluginID, id)
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isLowerNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 		if i == 0 {
-			if !isAlphaNum {
-				return fmt.Errorf("%w: %q (must start with alphanumeric)", ErrInvalidPluginID, id)
+			if !isLowerNum {
+				return fmt.Errorf("%w: %q (must start with lowercase ASCII letter or digit)", ErrInvalidPluginID, id)
 			}
 			continue
 		}
-		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
-			return fmt.Errorf("%w: %q (disallowed character %q)", ErrInvalidPluginID, id, c)
+		if !isLowerNum && c != '-' && c != '_' && c != '.' {
+			return fmt.Errorf("%w: %q (uppercase or special character %q not allowed)", ErrInvalidPluginID, id, c)
 		}
+	}
+	stem := id
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	if windowsReservedNames[stem] {
+		return fmt.Errorf("%w: %q is a reserved device name", ErrInvalidPluginID, id)
 	}
 	return nil
 }

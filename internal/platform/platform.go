@@ -31,7 +31,7 @@ const (
 	ModMask uint8 = ModCtrl | ModAlt | ModShift | ModMeta
 )
 
-// KeyKind classifies a low-level keyboard event.
+// KeyKind classifies a low-level keyboard event or logical portal shortcut action.
 type KeyKind uint8
 
 const (
@@ -39,6 +39,9 @@ const (
 	KeyUp
 	KeyModifierDown
 	KeyModifierUp
+	KeyPortalHoldDown
+	KeyPortalHoldUp
+	KeyPortalTap
 )
 
 // Special identifies navigation/selection keys intercepted during Pick mode or recording.
@@ -89,12 +92,17 @@ type HoldKey struct {
 	Name string
 }
 
-// FrontApp identifies the foreground application/window at the start of a dictation session.
+// FrontApp identifies the foreground application, focused edit control, and caret/selection
+// state at the start of (and during) a dictation session.
 type FrontApp struct {
-	Name     string
-	BundleID string
-	PID      int
-	Handle   uintptr // HWND on Windows, X11 Window ID on X11, 0 elsewhere
+	Name        string
+	BundleID    string
+	PID         int
+	Handle      uintptr // Top-level HWND on Windows, X11 Window ID on X11
+	FocusHandle uintptr // Focused child control HWND (Win32 GetGUIThreadInfo) or AXUIElement hash (macOS)
+	CaretStart  int     // Character offset of selection/caret start when HasCaret is true
+	CaretEnd    int     // Character offset of selection/caret end when HasCaret is true
+	HasCaret    bool    // True when exact edit selection/caret offset was verified by the OS
 }
 
 // Valid reports whether FrontApp carries a verifiable window or process identity.
@@ -102,24 +110,49 @@ func (a FrontApp) Valid() bool {
 	return a.Handle != 0 || a.PID != 0 || a.BundleID != ""
 }
 
-// SameTarget reports whether other still refers to the same foreground window/application.
+// SameTarget reports whether other still refers to the same foreground window/application
+// (and same focused sub-control if either snapshot reports FocusHandle).
 func (a FrontApp) SameTarget(other FrontApp) bool {
 	if !a.Valid() || !other.Valid() {
 		return false
 	}
 	if a.Handle != 0 || other.Handle != 0 {
-		return a.Handle != 0 && a.Handle == other.Handle
-	}
-	if a.PID != 0 || other.PID != 0 {
+		if a.Handle == 0 || a.Handle != other.Handle {
+			return false
+		}
+	} else if a.PID != 0 || other.PID != 0 {
 		if a.PID == 0 || a.PID != other.PID {
 			return false
 		}
 		if a.BundleID != "" && other.BundleID != "" && a.BundleID != other.BundleID {
 			return false
 		}
-		return true
+	} else if a.BundleID == "" || a.BundleID != other.BundleID {
+		return false
 	}
-	return a.BundleID != "" && a.BundleID == other.BundleID
+	if a.FocusHandle != 0 || other.FocusHandle != 0 {
+		return a.FocusHandle != 0 && a.FocusHandle == other.FocusHandle
+	}
+	return true
+}
+
+// SameEditLocation verifies that focus remains on the exact same input control AND that the
+// collapsed caret offset matches expectedCaret. Required before sending destructive Backspaces
+// so intra-window tab/field switches or manual cursor moves never delete unrelated user text.
+func (a FrontApp) SameEditLocation(cur FrontApp, expectedCaret int) bool {
+	if !a.SameTarget(cur) {
+		return false
+	}
+	if a.FocusHandle == 0 || cur.FocusHandle == 0 || a.FocusHandle != cur.FocusHandle {
+		return false
+	}
+	if !a.HasCaret || !cur.HasCaret {
+		return false
+	}
+	if cur.CaretStart != cur.CaretEnd {
+		return false
+	}
+	return cur.CaretStart == expectedCaret
 }
 
 // CaretRect describes the screen coordinates of the focused text caret.
@@ -142,30 +175,17 @@ const (
 
 // Backend is the unified zero-CGO platform capability interface.
 type Backend interface {
-	// StartHotkeyListener installs the global keyboard hook and calls fn on each event.
 	StartHotkeyListener(ctx context.Context, fn HookFunc) error
-	// InjectKey injects a single raw virtual key press/release tagged with MagicUserData.
 	InjectKey(code uint32, down bool) error
-	// Backspace deletes n characters before the caret.
 	Backspace(n int) error
-	// TypeText injects Unicode text directly without touching the clipboard.
 	TypeText(text string) error
-	// PasteText saves the clipboard, writes text, triggers paste, and restores the
-	// previous clipboard after ~500 ms if unchanged.
 	PasteText(ctx context.Context, text string) error
-	// IsAccessibilityGranted reports whether global input monitoring/injection is allowed.
 	IsAccessibilityGranted() bool
-	// RequestAccessibility prompts the OS accessibility permission dialog when supported.
 	RequestAccessibility() bool
-	// IsSecureInputActive reports whether a password/secure field blocks event taps.
 	IsSecureInputActive() bool
-	// FrontApplication returns the currently focused application/window if available.
 	FrontApplication() FrontApp
-	// RestoreFrontApp restores focus to a previously captured FrontApp.
 	RestoreFrontApp(app FrontApp) error
-	// Caret returns the current text caret rectangle if accessible.
 	Caret() (CaretRect, bool)
-	// Volume returns the platform system output volume backend.
 	Volume() VolumeBackend
 }
 
@@ -185,10 +205,14 @@ func NewTyper(b Backend) *Typer {
 
 // NewTyperForTarget constructs a streaming diff Typer bound to an explicit target FrontApp.
 func NewTyperForTarget(b Backend, target FrontApp) *Typer {
-	return &Typer{
+	t := &Typer{
 		backend:   b,
 		targetApp: target,
 	}
+	if target.HasCaret && target.CaretStart == target.CaretEnd {
+		t.expectedCaret = target.CaretStart
+	}
+	return t
 }
 
 // InjectDiff computes the common-prefix diff between prev and next and applies

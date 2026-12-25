@@ -3,14 +3,15 @@ package platform
 import (
 	"errors"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // MaxUTF16Chunk is macOS CGEventKeyboardSetUnicodeString's safe chunk size (20 UTF-16 units).
 const MaxUTF16Chunk = 20
 
-// ErrTargetFocusChanged indicates that the active window changed (or could not be verified)
-// when a destructive backspace rewrite was requested.
-var ErrTargetFocusChanged = errors.New("platform/typer: target window focus changed; destructive backspace halted")
+// ErrTargetFocusChanged indicates that the active window, edit control, or cursor/selection
+// changed (or could not be verified) when a destructive backspace rewrite was requested.
+var ErrTargetFocusChanged = errors.New("platform/typer: target edit focus or caret changed; destructive backspace halted")
 
 // ComputeDiff calculates the minimal rune-level common-prefix edit transforming prev into next.
 // It returns the number of Backspace presses required and the UTF-8 suffix to inject.
@@ -51,32 +52,48 @@ func SplitUTF16Chunks(s string, maxUnits int) [][]uint16 {
 }
 
 // Typer performs incremental streaming dictation injection by diffing against
-// the previously emitted text while guarding against cross-window backspace deletion.
+// the previously emitted text while guarding against cross-window, intra-window
+// control-switch, or cursor-movement backspace deletion.
 type Typer struct {
-	backend   Backend
-	targetApp FrontApp
-	typed     string
-	pending   string
-	degraded  bool
-	done      bool
+	backend       Backend
+	targetApp     FrontApp
+	expectedCaret int
+	typed         string
+	pending       string
+	degraded      bool
+	done          bool
 }
 
-func (t *Typer) canSendToTarget(requireVerified bool) bool {
+func (t *Typer) canAppendToTarget() bool {
 	if t.backend == nil {
 		return false
 	}
 	cur := t.backend.FrontApplication()
 	if t.targetApp.Valid() {
-		return cur.Valid() && t.targetApp.SameTarget(cur)
+		if !cur.Valid() || !t.targetApp.SameTarget(cur) {
+			return false
+		}
+		// If both snapshots carry exact caret offsets, also ensure the user hasn't moved the cursor.
+		if t.targetApp.HasCaret && cur.HasCaret {
+			return cur.CaretStart == cur.CaretEnd && cur.CaretStart == t.expectedCaret
+		}
+		return true
 	}
-	// If the platform cannot identify active windows (e.g. generic Wayland), allow
-	// pure forward appends (requireVerified=false), but block destructive backspaces.
-	return !requireVerified
+	return true
+}
+
+func (t *Typer) canBackspaceTarget() bool {
+	if t.backend == nil {
+		return false
+	}
+	cur := t.backend.FrontApplication()
+	return t.targetApp.SameEditLocation(cur, t.expectedCaret)
 }
 
 // Update diffs text against what has already been typed and sends backspaces + new suffix.
-// If a destructive backspace is needed (bs > 0) or focus moved to a different window,
-// Typer halts streaming mutation and buffers pending text instead of deleting unrelated content.
+// Destructive backspaces (bs > 0) require exact edit-control AND caret/selection verification;
+// if focus/caret moved or cannot be verified, Typer halts destructive edits and stores Pending()
+// for explicit user confirmation.
 func (t *Typer) Update(text string) error {
 	if t.done || t.backend == nil {
 		return nil
@@ -90,7 +107,7 @@ func (t *Typer) Update(text string) error {
 		return nil
 	}
 	if bs > 0 {
-		if !t.canSendToTarget(true) {
+		if !t.canBackspaceTarget() {
 			t.degraded = true
 			t.pending = text
 			return ErrTargetFocusChanged
@@ -98,7 +115,8 @@ func (t *Typer) Update(text string) error {
 		if err := t.backend.Backspace(bs); err != nil {
 			return err
 		}
-	} else if !t.canSendToTarget(false) {
+		t.expectedCaret -= bs
+	} else if !t.canAppendToTarget() {
 		t.degraded = true
 		t.pending = text
 		return ErrTargetFocusChanged
@@ -107,6 +125,7 @@ func (t *Typer) Update(text string) error {
 		if err := t.backend.TypeText(suffix); err != nil {
 			return err
 		}
+		t.expectedCaret += utf8.RuneCountInString(suffix)
 	}
 	t.typed = text
 	return nil
@@ -117,18 +136,18 @@ func (t *Typer) Finish() {
 	t.done = true
 }
 
-// Degraded reports whether streaming diff was halted due to a target window focus change
-// or unverifiable focus during a destructive backspace.
+// Degraded reports whether streaming diff was halted due to a target window, control,
+// or caret change (or unverifiable caret during a destructive backspace).
 func (t *Typer) Degraded() bool {
 	return t.degraded
 }
 
-// Pending returns the latest uninjected transcript when Degraded() is true.
+// Pending returns the latest uninjected full transcript when Degraded() is true.
 func (t *Typer) Pending() string {
 	return t.pending
 }
 
-// Typed returns the text currently believed to be injected in the original target window.
+// Typed returns the text currently believed to be injected in the original target location.
 func (t *Typer) Typed() string {
 	return t.typed
 }

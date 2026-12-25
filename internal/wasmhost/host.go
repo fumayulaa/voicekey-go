@@ -29,6 +29,7 @@ const (
 	SessionScratchBytes  = 4096
 	FrameFlagIsLast      = uint32(1 << 0)
 	FrameFlagIsRawBytes  = uint32(1 << 1)
+	DefaultLoadTimeout   = 10 * time.Second
 	DefaultActorCallTime = 30 * time.Second
 )
 
@@ -38,15 +39,14 @@ type Options struct {
 	CacheDir              string
 	AllowLocalhostForTest bool
 	MemoryLimitPages      uint32
+	LoadTimeout           time.Duration
 }
 
 // Runtime hosts compiled and instantiated VoiceKey WASM plugins.
 type Runtime struct {
-	opts  Options
-	cache wazero.CompilationCache
-	mu    sync.Mutex
-	// Each plugin gets its own wazero.Runtime instance with isolated host imports.
-	// Sharing the CompilationCache keeps cold-start fast while preventing import collisions.
+	opts   Options
+	cache  wazero.CompilationCache
+	mu     sync.Mutex
 	closed bool
 }
 
@@ -60,6 +60,9 @@ func NewRuntime(opts Options) (*Runtime, error) {
 	}
 	if opts.MemoryLimitPages == 0 {
 		opts.MemoryLimitPages = DefaultMemoryPages
+	}
+	if opts.LoadTimeout <= 0 {
+		opts.LoadTimeout = DefaultLoadTimeout
 	}
 	if err := os.MkdirAll(opts.CacheDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create wasm cache dir: %w", err)
@@ -187,8 +190,7 @@ func IntersectAllowedHosts(hostAllowed, guestReported []string, allowLocalhost b
 			continue
 		}
 		if strings.HasPrefix(g, "*.") {
-			// A guest wildcard is allowed only if the exact same or broader wildcard exists in hostAllowed.
-			suffix := g[1:] // ".example.com"
+			suffix := g[1:]
 			allowed := false
 			for _, hh := range hostAllowed {
 				h := strings.ToLower(strings.TrimSpace(hh))
@@ -211,7 +213,9 @@ func IntersectAllowedHosts(hostAllowed, guestReported []string, allowLocalhost b
 	return narrowed
 }
 
-// LoadPlugin compiles, instantiates (reactor mode), and wraps a WASM plugin as a vktypes.Provider.
+// LoadPlugin compiles, instantiates (reactor mode, including _initialize), and wraps a WASM
+// plugin under a hard bounded deadline so an infinite loop in _initialize or vk_manifest
+// aborts cleanly and closes the wazero runtime rather than hanging startup.
 func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedManifest vktypes.PluginManifest) (*PluginProvider, error) {
 	r.mu.Lock()
 	if r.closed {
@@ -228,6 +232,13 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 			return nil, err
 		}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Enforce a hard shared deadline across compilation, _initialize instantiation, and vk_manifest.
+	loadCtx, loadCancel := context.WithTimeout(ctx, r.opts.LoadTimeout)
+	defer loadCancel()
 
 	hostApprovedHosts := append([]string(nil), expectedManifest.Net.AllowedHosts...)
 
@@ -235,11 +246,11 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 		WithCompilationCache(r.cache).
 		WithMemoryLimitPages(r.opts.MemoryLimitPages).
 		WithCloseOnContextDone(true)
-	wRT := wazero.NewRuntimeWithConfig(ctx, cfg)
+	wRT := wazero.NewRuntimeWithConfig(loadCtx, cfg)
 
 	// Empty WASI FSConfig: zero host filesystem access.
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, wRT); err != nil {
-		_ = wRT.Close(ctx)
+	if _, err := wasi_snapshot_preview1.Instantiate(loadCtx, wRT); err != nil {
+		_ = wRT.Close(context.Background())
 		return nil, fmt.Errorf("instantiate wasi: %w", err)
 	}
 
@@ -265,17 +276,17 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 		}
 	})
 
-	if err := p.instantiateHostModule(ctx); err != nil {
+	if err := p.instantiateHostModule(loadCtx); err != nil {
 		lifeCancel()
-		_ = wRT.Close(ctx)
+		_ = wRT.Close(context.Background())
 		return nil, err
 	}
 
 	t0 := time.Now()
-	compiled, err := wRT.CompileModule(ctx, wasmBytes)
+	compiled, err := wRT.CompileModule(loadCtx, wasmBytes)
 	if err != nil {
 		lifeCancel()
-		_ = wRT.Close(ctx)
+		_ = wRT.Close(context.Background())
 		return nil, fmt.Errorf("compile wasm: %w", err)
 	}
 	p.metrics.CompileMS = time.Since(t0).Milliseconds()
@@ -291,10 +302,10 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	} else {
 		modCfg = modCfg.WithStartFunctions()
 	}
-	mod, err := wRT.InstantiateModule(ctx, compiled, modCfg)
+	mod, err := wRT.InstantiateModule(loadCtx, compiled, modCfg)
 	if err != nil {
 		lifeCancel()
-		_ = wRT.Close(ctx)
+		_ = wRT.Close(context.Background())
 		return nil, fmt.Errorf("instantiate wasm: %w", err)
 	}
 	p.metrics.InstantiateMS = time.Since(t1).Milliseconds()
@@ -313,7 +324,7 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 
 	if p.fnAlloc == nil || p.fnDealloc == nil {
 		lifeCancel()
-		_ = wRT.Close(ctx)
+		_ = wRT.Close(context.Background())
 		return nil, errors.New("wasm plugin missing required vk_alloc/vk_dealloc exports")
 	}
 
@@ -321,7 +332,7 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 		kv, err := NewKVStore(r.opts.DataDir, expectedManifest.ID)
 		if err != nil {
 			lifeCancel()
-			_ = wRT.Close(ctx)
+			_ = wRT.Close(context.Background())
 			return nil, err
 		}
 		p.kv = kv
@@ -337,13 +348,14 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 
 	go p.actorLoop()
 
-	// Refresh descriptive metadata from guest if exported, while enforcing host-approved
-	// allowed_hosts as the strict upper bound (guest can only narrow, never expand).
 	if p.fnManifest != nil {
-		_ = p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		if err := p.execActor(loadCtx, func(callCtx context.Context, _ api.Module) error {
 			res, err := p.fnManifest.Call(callCtx)
-			if err != nil || len(res) == 0 || res[0] == 0 {
+			if err != nil {
 				return err
+			}
+			if len(res) == 0 || res[0] == 0 {
+				return nil
 			}
 			b, err := p.readAndFreeGuest(callCtx, res[0])
 			if err != nil || len(b) == 0 {
@@ -379,7 +391,10 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			_ = p.Close()
+			return nil, fmt.Errorf("guest vk_manifest failed: %w", err)
+		}
 	}
 
 	return p, nil
@@ -392,8 +407,6 @@ func (p *PluginProvider) Metrics() LoadMetrics {
 	return m
 }
 
-// deriveCallContext binds a single WASM guest invocation to both the plugin lifecycle
-// context and the caller's context/deadline (defaulting to DefaultActorCallTime).
 func (p *PluginProvider) deriveCallContext(callerCtx context.Context) (context.Context, context.CancelFunc) {
 	if callerCtx == nil {
 		return context.WithTimeout(p.lifeCtx, DefaultActorCallTime)
@@ -911,7 +924,6 @@ func (p *PluginProvider) Close() error {
 	p.closeOnce.Do(func() {
 		p.sessionOn.Store(false)
 		p.ws.closeAll()
-		// Cancel lifecycle context FIRST so any blocked guest call aborts via WithCloseOnContextDone(true).
 		if p.lifeCancel != nil {
 			p.lifeCancel()
 		}
@@ -920,7 +932,6 @@ func (p *PluginProvider) Close() error {
 		case <-p.stoppedCh:
 			err = p.rt.Close(context.Background())
 		case <-time.After(500 * time.Millisecond):
-			// Force-close wazero runtime to interrupt unresponsive guest execution, then drain stoppedCh.
 			err = p.rt.Close(context.Background())
 			select {
 			case <-p.stoppedCh:
