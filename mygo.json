@@ -1,0 +1,26 @@
+{
+  "name": "VoiceKey",
+  "slug": "voicekey",
+  "identifier": "local.ccds.voicekey",
+  "version": "1.0.0",
+  "urlSchemes": ["voicekey"],
+  "resources": ["assets/sounds", "assets/icons"],
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "signingIdentity": "-",
+    "formats": ["dmg"],
+    "infoPlist": {
+      "LSUIElement": true,
+      "NSMicrophoneUsageDescription": "VoiceKey 需要使用麦克风进行实时语音转写与听写输入。",
+      "NSAppleEventsUsageDescription": "VoiceKey 需要辅助功能与事件控制在当前光标位置输入识别文本。"
+    }
+  },
+  "windows": {
+    "displayName": "VoiceKey",
+    "installDirName": "VoiceKey"
+  },
+  "linux": {
+    "webview": true,
+    "formats": ["deb", "rpm", "appimage"]
+  }
+}

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-crossbuild:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+
+      - name: Vet & Unit Tests (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./...
+          go test -v ./internal/...
+
+      - name: Build WASM Example Plugin (wasip1)
+        run: |
+          GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o /tmp/mock-ws-asr.wasm ./examples/plugins/mock-ws-asr
+
+      - name: Cross-Build All 6 Desktop Targets & Doctor Smoke Test
+        run: |
+          chmod +x scripts/build-all.sh scripts/package-linux.sh
+          ./scripts/build-all.sh
+          ./scripts/package-linux.sh
+          ./dist/linux-amd64/voicekey doctor --json

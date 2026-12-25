@@ -1,0 +1,622 @@
+package platform
+
+import (
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// TapThreshold separates a quick tap from a hold-to-talk press (matches hotkey.rs).
+const TapThreshold = 300 * time.Millisecond
+
+// HotEventKind enumerates events emitted by the hotkey state machine.
+type HotEventKind uint8
+
+const (
+	HotPress HotEventKind = iota
+	HotLongPress
+	HotRelease
+	HotTap
+	HotCancel
+	HotEscape
+	HotPick
+	HotRecorded
+	HotRecordedHold
+)
+
+// Shortcut represents a tap shortcut (either a single modifier or mods+key).
+type Shortcut struct {
+	Code uint32 `json:"code"`
+	Mods uint8  `json:"mods"`
+	Name string `json:"name"`
+}
+
+// IsModifier reports whether the shortcut is a standalone modifier tap.
+func (s Shortcut) IsModifier() bool {
+	if s.Mods != 0 {
+		return false
+	}
+	_, _, ok := LookupModifier(s.Code)
+	return ok
+}
+
+// Combo represents a recorded hold-to-talk key combination.
+type Combo struct {
+	Codes []uint32 `json:"codes"`
+	Name  string   `json:"name"`
+}
+
+// Chord is the compiled runtime representation of a multi-key hold combination.
+type Chord struct {
+	Mods []uint32
+	Key  uint32
+	HasK bool
+}
+
+// HotEvent is emitted by HotkeyMachine to the controller.
+type HotEvent struct {
+	Kind         HotEventKind
+	Pick         Special
+	Recorded     *Shortcut
+	RecordedHold *Combo
+}
+
+// HotkeyConfig configures hold and tap triggers for HotkeyMachine.
+type HotkeyConfig struct {
+	Hold  uint32
+	Chord *Chord
+	Tap   *Shortcut
+}
+
+// SetHold compiles a list of key codes into either a single Hold modifier or a Chord.
+func (c *HotkeyConfig) SetHold(codes []uint32) {
+	c.Hold = 0
+	c.Chord = nil
+	if len(codes) == 0 {
+		return
+	}
+	if len(codes) == 1 {
+		if _, _, ok := LookupModifier(codes[0]); ok {
+			c.Hold = codes[0]
+			return
+		}
+	}
+	var mods []uint32
+	var key uint32
+	var hasK bool
+	for _, code := range codes {
+		if _, _, ok := LookupModifier(code); ok {
+			mods = append(mods, code)
+		} else if !hasK {
+			key = code
+			hasK = true
+		}
+	}
+	c.Chord = &Chord{Mods: mods, Key: key, HasK: hasK}
+}
+
+// ValidHold reports whether codes form a legal hold-to-talk trigger:
+// pure modifier(s), single F-key, or non-Shift modifier + single key.
+func ValidHold(codes []uint32) bool {
+	if len(codes) == 0 {
+		return false
+	}
+	var keys []uint32
+	strongMod := false
+	for _, code := range codes {
+		if flag, _, ok := LookupModifier(code); ok {
+			if flag != ModShift {
+				strongMod = true
+			}
+		} else {
+			keys = append(keys, code)
+		}
+	}
+	switch len(keys) {
+	case 0:
+		return len(codes) > 0
+	case 1:
+		return IsFunctionKey(keys[0]) || strongMod
+	default:
+		return false
+	}
+}
+
+// HotkeyMachine is a 1:1 Go port of VoiceKey's hotkey.rs state machine.
+type HotkeyMachine struct {
+	mu           sync.Mutex
+	cfg          HotkeyConfig
+	swallowMods  bool // true on Windows where swallowed modifiers are replayed on short tap/cancel
+	replayKey    func(code uint32, down bool)
+	emit         func(HotEvent)
+	nowFn        func() time.Time
+	scheduleFn   func(d time.Duration, fn func())
+	picking      atomic.Bool
+	recording    atomic.Bool
+	recordHold   atomic.Bool
+	paused       atomic.Bool
+	downCode     uint32
+	hasDown      bool
+	swallowed    uint32
+	hasSwallowed bool
+	pressedAt    time.Time
+	cancelled    bool
+	active       bool
+	gen          uint64
+	heldSwallow  bool
+	tapped       bool
+
+	recPending uint32
+	hasRecPend bool
+	recMulti   bool
+	recHeld    []recKey
+	recPeak    []recKey
+
+	heldMods    []uint32
+	heldKey     uint32
+	hasHeldKey  bool
+	chordOn     bool
+	chordActive bool
+}
+
+type recKey struct {
+	code uint32
+	name string
+}
+
+// NewHotkeyMachine constructs a HotkeyMachine.
+// If swallowMods is true (typically Windows), standalone hold/tap modifier presses are
+// swallowed and replayed via replayKey on <300ms tap or chord cancellation.
+func NewHotkeyMachine(swallowMods bool, replayKey func(code uint32, down bool), emit func(HotEvent)) *HotkeyMachine {
+	return &HotkeyMachine{
+		swallowMods: swallowMods,
+		replayKey:   replayKey,
+		emit:        emit,
+		nowFn:       time.Now,
+		scheduleFn: func(d time.Duration, fn func()) {
+			time.AfterFunc(d, fn)
+		},
+	}
+}
+
+// SetConfig replaces the active hotkey configuration.
+func (m *HotkeyMachine) SetConfig(cfg HotkeyConfig) {
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
+}
+
+// SetPicking enables/disables interception of navigation/digit/Enter/Esc keys.
+func (m *HotkeyMachine) SetPicking(v bool) { m.picking.Store(v) }
+
+// SetRecording puts the machine into shortcut recording mode.
+func (m *HotkeyMachine) SetRecording(recording, isHold bool) {
+	m.recordHold.Store(isHold)
+	m.recording.Store(recording)
+	if !recording {
+		m.mu.Lock()
+		m.hasRecPend = false
+		m.recMulti = false
+		m.recHeld = nil
+		m.recPeak = nil
+		m.mu.Unlock()
+	}
+}
+
+// SetPaused pauses/resumes global hotkey processing.
+func (m *HotkeyMachine) SetPaused(v bool) { m.paused.Store(v) }
+
+// SetClockAndScheduler overrides time and timer scheduling for deterministic unit tests.
+func (m *HotkeyMachine) SetClockAndScheduler(now func() time.Time, schedule func(time.Duration, func())) {
+	m.mu.Lock()
+	if now != nil {
+		m.nowFn = now
+	}
+	if schedule != nil {
+		m.scheduleFn = schedule
+	}
+	m.mu.Unlock()
+}
+
+func (m *HotkeyMachine) send(ev HotEvent) {
+	if m.emit != nil {
+		m.emit(ev)
+	}
+}
+
+func (m *HotkeyMachine) replay(code uint32, down bool) {
+	if m.replayKey != nil {
+		m.replayKey(code, down)
+	}
+}
+
+// Handle processes a single KeyEvent and returns true if it should be swallowed.
+func (m *HotkeyMachine) Handle(e KeyEvent) bool {
+	if m.recording.Load() {
+		m.mu.Lock()
+		var out bool
+		if m.recordHold.Load() {
+			out = m.handleRecordHoldLocked(e)
+		} else {
+			out = m.handleRecordLocked(e)
+		}
+		m.mu.Unlock()
+		return out
+	}
+
+	if e.Kind == KeyDown && m.picking.Load() {
+		if sp := LookupSpecial(e.Code); sp != SpecialNone {
+			m.send(HotEvent{Kind: HotPick, Pick: sp})
+			return true
+		}
+	}
+
+	if m.paused.Load() {
+		return false
+	}
+
+	m.mu.Lock()
+	var events []HotEvent
+	var replays []struct {
+		code uint32
+		down bool
+	}
+	emitLater := func(ev HotEvent) {
+		events = append(events, ev)
+	}
+	replayLater := func(code uint32, down bool) {
+		replays = append(replays, struct {
+			code uint32
+			down bool
+		}{code, down})
+	}
+
+	swallow := m.handleLocked(e, emitLater, replayLater)
+	m.mu.Unlock()
+
+	for _, r := range replays {
+		m.replay(r.code, r.down)
+	}
+	for _, ev := range events {
+		m.send(ev)
+	}
+	return swallow
+}
+
+func (m *HotkeyMachine) handleLocked(
+	e KeyEvent,
+	emit func(HotEvent),
+	replay func(uint32, bool),
+) bool {
+	if m.cfg.Chord != nil {
+		if m.handleChordLocked(m.cfg.Chord, e, emit, replay) {
+			return true
+		}
+	}
+
+	switch e.Kind {
+	case KeyDown:
+		if LookupSpecial(e.Code) == SpecialEscape && !e.Repeat {
+			emit(HotEvent{Kind: HotEscape})
+		}
+		if t := m.cfg.Tap; t != nil && !t.IsModifier() {
+			if e.Code == t.Code && (e.Mods&ModMask) == t.Mods {
+				m.swallowed = e.Code
+				m.hasSwallowed = true
+				if !e.Repeat {
+					emit(HotEvent{Kind: HotTap})
+				}
+				return true
+			}
+		}
+		if m.hasDown && !m.active {
+			m.cancelPendingLocked(emit, replay)
+		}
+		return false
+
+	case KeyUp:
+		if m.hasSwallowed && m.swallowed == e.Code {
+			m.hasSwallowed = false
+			return true
+		}
+		return false
+
+	case KeyModifierDown, KeyModifierUp:
+		pressed := e.Kind == KeyModifierDown
+		var tapCode uint32
+		var hasTap bool
+		if t := m.cfg.Tap; t != nil && t.IsModifier() {
+			tapCode = t.Code
+			hasTap = true
+		}
+		targetCode := e.Code
+		if m.hasDown {
+			targetCode = m.downCode
+		}
+		ours := e.Code == targetCode && (e.Code == m.cfg.Hold || (hasTap && e.Code == tapCode))
+		if !ours {
+			if m.hasDown && !m.active {
+				m.cancelPendingLocked(emit, replay)
+			}
+			return false
+		}
+
+		if pressed && !m.hasDown {
+			m.downCode = e.Code
+			m.hasDown = true
+			m.pressedAt = m.nowFn()
+			m.cancelled = false
+			m.tapped = false
+			m.gen++
+			gen := m.gen
+			emit(HotEvent{Kind: HotPress})
+			if e.Code == m.cfg.Hold && m.cfg.Hold != 0 {
+				m.scheduleFn(TapThreshold, func() {
+					m.mu.Lock()
+					fire := m.gen == gen && m.hasDown && !m.cancelled
+					if fire {
+						m.active = true
+					}
+					m.mu.Unlock()
+					if fire {
+						m.send(HotEvent{Kind: HotLongPress})
+					}
+				})
+			}
+			m.heldSwallow = m.swallowMods
+			return m.heldSwallow
+		}
+		if pressed {
+			return m.heldSwallow
+		}
+		if !m.hasDown {
+			return false
+		}
+
+		m.hasDown = false
+		m.gen++
+		swallowed := m.heldSwallow
+		m.heldSwallow = false
+		if m.active {
+			m.active = false
+			emit(HotEvent{Kind: HotRelease})
+		} else if hasTap && e.Code == tapCode && !m.cancelled && m.nowFn().Sub(m.pressedAt) < TapThreshold {
+			m.tapped = true
+			emit(HotEvent{Kind: HotTap})
+		} else if swallowed {
+			emit(HotEvent{Kind: HotCancel})
+			replay(e.Code, true)
+			replay(e.Code, false)
+		} else {
+			emit(HotEvent{Kind: HotCancel})
+		}
+		return swallowed
+	}
+	return false
+}
+
+func (m *HotkeyMachine) cancelPendingLocked(emit func(HotEvent), replay func(uint32, bool)) {
+	if m.cancelled {
+		return
+	}
+	m.cancelled = true
+	m.gen++
+	emit(HotEvent{Kind: HotCancel})
+	if m.heldSwallow {
+		m.heldSwallow = false
+		if m.hasDown {
+			replay(m.downCode, true)
+		}
+	}
+}
+
+func (m *HotkeyMachine) handleChordLocked(
+	c *Chord,
+	e KeyEvent,
+	emit func(HotEvent),
+	replay func(uint32, bool),
+) bool {
+	m.trackLocked(e)
+
+	exactKey := (!c.HasK && !m.hasHeldKey) || (c.HasK && m.hasHeldKey && m.heldKey == c.Key)
+	exactMods := len(m.heldMods) == len(c.Mods)
+	if exactMods {
+		for _, mod := range c.Mods {
+			if !slices.Contains(m.heldMods, mod) {
+				exactMods = false
+				break
+			}
+		}
+	}
+	exact := exactKey && exactMods
+
+	kept := exactKey
+	if kept {
+		for _, mod := range c.Mods {
+			if !slices.Contains(m.heldMods, mod) {
+				kept = false
+				break
+			}
+		}
+	}
+
+	starts := !c.HasK || (e.Kind == KeyDown && e.Code == c.Key && !e.Repeat)
+	if !m.chordOn && exact && starts {
+		if m.hasDown && !m.active {
+			m.cancelPendingLocked(emit, replay)
+		}
+		m.chordOn = true
+		m.gen++
+		gen := m.gen
+		emit(HotEvent{Kind: HotPress})
+		m.scheduleFn(TapThreshold, func() {
+			m.mu.Lock()
+			fire := m.gen == gen && m.chordOn
+			if fire {
+				m.chordActive = true
+			}
+			m.mu.Unlock()
+			if fire {
+				m.send(HotEvent{Kind: HotLongPress})
+			}
+		})
+	} else if m.chordOn {
+		ok := exact
+		if m.chordActive {
+			ok = kept
+		}
+		if !ok {
+			m.chordOn = false
+			m.gen++
+			if m.chordActive {
+				m.chordActive = false
+				emit(HotEvent{Kind: HotRelease})
+			} else {
+				emit(HotEvent{Kind: HotCancel})
+			}
+		}
+	}
+
+	if m.chordOn && e.Kind == KeyDown && c.HasK && e.Code == c.Key {
+		m.swallowed = e.Code
+		m.hasSwallowed = true
+		return true
+	}
+	return false
+}
+
+func (m *HotkeyMachine) trackLocked(e KeyEvent) {
+	switch e.Kind {
+	case KeyModifierDown, KeyModifierUp:
+		if _, _, ok := LookupModifier(e.Code); !ok {
+			return
+		}
+		m.heldMods = slices.DeleteFunc(m.heldMods, func(c uint32) bool { return c == e.Code })
+		if e.Kind == KeyModifierDown {
+			m.heldMods = append(m.heldMods, e.Code)
+		} else if e.Mods&(ModMask|ModFn) == 0 {
+			m.heldMods = nil
+		}
+	case KeyDown:
+		m.heldMods = slices.DeleteFunc(m.heldMods, func(c uint32) bool {
+			flag, _, ok := LookupModifier(c)
+			return !ok || (e.Mods&flag) == 0
+		})
+		if !e.Repeat {
+			m.heldKey = e.Code
+			m.hasHeldKey = true
+		}
+	case KeyUp:
+		if m.hasHeldKey && m.heldKey == e.Code {
+			m.hasHeldKey = false
+		}
+	}
+}
+
+func (m *HotkeyMachine) handleRecordLocked(e KeyEvent) bool {
+	done := func(sc *Shortcut) {
+		m.recording.Store(false)
+		m.hasRecPend = false
+		m.recMulti = false
+		m.send(HotEvent{Kind: HotRecorded, Recorded: sc})
+	}
+	switch e.Kind {
+	case KeyDown:
+		mods := e.Mods & ModMask
+		if LookupSpecial(e.Code) == SpecialEscape && mods == 0 {
+			done(nil)
+		} else if mods != 0 || IsFunctionKey(e.Code) {
+			done(&Shortcut{Code: e.Code, Mods: mods, Name: KeyName(e)})
+		}
+	case KeyModifierDown:
+		if !m.hasRecPend && !m.recMulti {
+			m.recPending = e.Code
+			m.hasRecPend = true
+		} else {
+			m.hasRecPend = false
+			m.recMulti = true
+		}
+	case KeyModifierUp:
+		if m.hasRecPend && m.recPending == e.Code {
+			m.hasRecPend = false
+			done(&Shortcut{Code: e.Code, Mods: 0, Name: KeyName(e)})
+		} else if e.Mods&(ModMask|ModFn) == 0 {
+			m.hasRecPend = false
+			m.recMulti = false
+		}
+	}
+	return true
+}
+
+func (m *HotkeyMachine) handleRecordHoldLocked(e KeyEvent) bool {
+	_, _, isMod := LookupModifier(e.Code)
+	switch e.Kind {
+	case KeyDown:
+		if e.Repeat {
+			return true
+		}
+		if len(m.recHeld) == 0 && LookupSpecial(e.Code) == SpecialEscape {
+			m.recording.Store(false)
+			m.recHeld = nil
+			m.recPeak = nil
+			m.send(HotEvent{Kind: HotRecordedHold, RecordedHold: nil})
+			return true
+		}
+		if !isMod {
+			m.addRecKeyLocked(e)
+		}
+	case KeyModifierDown:
+		if isMod {
+			m.addRecKeyLocked(e)
+		}
+	case KeyUp, KeyModifierUp:
+		m.recHeld = slices.DeleteFunc(m.recHeld, func(k recKey) bool { return k.code == e.Code })
+		peak := m.recPeak
+		m.recPeak = nil
+		slices.SortStableFunc(peak, func(a, b recKey) int {
+			_, _, aMod := LookupModifier(a.code)
+			_, _, bMod := LookupModifier(b.code)
+			if aMod == bMod {
+				return 0
+			}
+			if aMod {
+				return -1
+			}
+			return 1
+		})
+		codes := make([]uint32, len(peak))
+		names := make([]string, len(peak))
+		for i, k := range peak {
+			codes[i] = k.code
+			names[i] = k.name
+		}
+		if ValidHold(codes) {
+			m.recording.Store(false)
+			m.recHeld = nil
+			m.recPeak = nil
+			m.send(HotEvent{
+				Kind: HotRecordedHold,
+				RecordedHold: &Combo{
+					Codes: codes,
+					Name:  strings.Join(names, " + "),
+				},
+			})
+		} else {
+			m.recPeak = slices.Clone(m.recHeld)
+		}
+	}
+	return true
+}
+
+func (m *HotkeyMachine) addRecKeyLocked(e KeyEvent) {
+	if slices.ContainsFunc(m.recHeld, func(k recKey) bool { return k.code == e.Code }) {
+		return
+	}
+	k := recKey{code: e.Code, name: KeyName(e)}
+	if !slices.ContainsFunc(m.recPeak, func(p recKey) bool { return p.code == e.Code }) {
+		m.recPeak = append(m.recPeak, k)
+	}
+	m.recHeld = append(m.recHeld, k)
+}

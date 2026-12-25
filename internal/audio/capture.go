@@ -1,0 +1,394 @@
+// Package audio provides zero-CGO 16 kHz mono PCM16 microphone capture,
+// preroll ring buffering, lead silence pacing, RMS dBFS speech metering,
+// deterministic fake capture for tests, and WAV sound cue playback.
+package audio
+
+import (
+	"context"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo/plugins/audiocapture"
+)
+
+const (
+	// SampleRate is the unified speech capture sample rate (16 kHz).
+	SampleRate = 16000
+	// Channels is mono capture (1 channel).
+	Channels = 1
+	// FrameSamples is 20 ms at 16 kHz mono (320 int16 samples).
+	FrameSamples = 320
+	// FrameDuration is the duration of one PCM16 frame (20 ms).
+	FrameDuration = 20 * time.Millisecond
+	// PrerollFrames holds 1 second (50 × 20 ms) of pre-activation audio.
+	PrerollFrames = 50
+	// LeadZeroFrames is 200 ms (10 × 20 ms) of leading silence prepended for ASRs.
+	LeadZeroFrames = 10
+	// SpeechLevelThreshold matches VoiceKey's normalized speech trigger threshold.
+	SpeechLevelThreshold float32 = 0.3
+	// FloorDBFS is mapped to normalized level 0.0.
+	FloorDBFS = -50.0
+	// CeilDBFS is mapped to normalized level 1.0.
+	CeilDBFS = -10.0
+)
+
+// DeviceInfo describes an available microphone device.
+type DeviceInfo struct {
+	ID         string
+	Name       string
+	Channels   int
+	SampleRate int
+	IsDefault  bool
+}
+
+// ListMicrophones enumerates microphone input devices using mygo's zero-CGO audiocapture plugin.
+func ListMicrophones() ([]DeviceInfo, error) {
+	devs, err := audiocapture.Devices()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DeviceInfo, 0, len(devs))
+	for _, d := range devs {
+		if d.Kind != audiocapture.KindMicrophone {
+			continue
+		}
+		out = append(out, DeviceInfo{
+			ID:         d.ID,
+			Name:       d.Name,
+			Channels:   d.Channels,
+			SampleRate: d.SampleRate,
+			IsDefault:  d.IsDefault,
+		})
+	}
+	return out, nil
+}
+
+// Capture streams 320-sample (20 ms) 16 kHz mono PCM16 frames and normalized level readings.
+type Capture interface {
+	Start(ctx context.Context, onFrame func(pcm []int16, level float32)) error
+	Stop() error
+}
+
+// ComputeLevelDBFS calculates the RMS level in dBFS and maps [-50, -10] dBFS to [0, 1].
+func ComputeLevelDBFS(pcm []int16) (level float32, dbfs float64) {
+	if len(pcm) == 0 {
+		return 0, -100.0
+	}
+	var sumSq float64
+	for _, s := range pcm {
+		f := float64(s) / 32768.0
+		sumSq += f * f
+	}
+	rms := math.Sqrt(sumSq / float64(len(pcm)))
+	if rms <= 1e-6 {
+		return 0, -100.0
+	}
+	dbfs = 20.0 * math.Log10(rms)
+	norm := (dbfs - FloorDBFS) / (CeilDBFS - FloorDBFS)
+	if norm < 0 {
+		norm = 0
+	} else if norm > 1 {
+		norm = 1
+	}
+	return float32(norm), dbfs
+}
+
+// IsSpeech reports whether normalized level exceeds SpeechLevelThreshold (0.3).
+func IsSpeech(level float32) bool {
+	return level > SpeechLevelThreshold
+}
+
+// Float32ToPCM16 converts normalized float32 samples in [-1, 1] into signed 16-bit PCM.
+func Float32ToPCM16(src []float32, dst []int16) []int16 {
+	if cap(dst) < len(src) {
+		dst = make([]int16, len(src))
+	} else {
+		dst = dst[:len(src)]
+	}
+	for i, v := range src {
+		if v > 1.0 {
+			v = 1.0
+		} else if v < -1.0 {
+			v = -1.0
+		}
+		dst[i] = int16(math.Round(float64(v * 32767.0)))
+	}
+	return dst
+}
+
+// PrerollRing is a fixed-capacity ring buffer storing the most recent PrerollFrames
+// PCM16 frames (1 second at 20 ms/frame).
+type PrerollRing struct {
+	mu     sync.Mutex
+	buf    [][]int16
+	cap    int
+	head   int
+	length int
+}
+
+// NewPrerollRing creates a ring buffer holding up to capacity frames.
+func NewPrerollRing(capacity int) *PrerollRing {
+	if capacity <= 0 {
+		capacity = PrerollFrames
+	}
+	return &PrerollRing{
+		buf: make([][]int16, capacity),
+		cap: capacity,
+	}
+}
+
+// Push appends a copy of frame, overwriting the oldest frame when full.
+func (r *PrerollRing) Push(frame []int16) {
+	cp := make([]int16, len(frame))
+	copy(cp, frame)
+	r.mu.Lock()
+	idx := (r.head + r.length) % r.cap
+	if r.length == r.cap {
+		r.buf[r.head] = cp
+		r.head = (r.head + 1) % r.cap
+	} else {
+		r.buf[idx] = cp
+		r.length++
+	}
+	r.mu.Unlock()
+}
+
+// Drain removes and returns all buffered frames in chronological order.
+func (r *PrerollRing) Drain() [][]int16 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.length == 0 {
+		return nil
+	}
+	out := make([][]int16, r.length)
+	for i := range r.length {
+		out[i] = r.buf[(r.head+i)%r.cap]
+		r.buf[(r.head+i)%r.cap] = nil
+	}
+	r.head = 0
+	r.length = 0
+	return out
+}
+
+// Len returns the current number of buffered frames.
+func (r *PrerollRing) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.length
+}
+
+// LeadPacer prepends LeadZeroFrames (10 × 20 ms = 200 ms) of silence at a pace
+// of at least FrameDuration per frame before emitting live audio frames.
+type LeadPacer struct {
+	leadFrames int
+	pace       time.Duration
+	sleepFn    func(time.Duration)
+	sent       bool
+	mu         sync.Mutex
+}
+
+// NewLeadPacer constructs a LeadPacer with default 10 zero frames at 20 ms pace.
+func NewLeadPacer(leadFrames int, pace time.Duration) *LeadPacer {
+	if leadFrames <= 0 {
+		leadFrames = LeadZeroFrames
+	}
+	if pace < 0 {
+		pace = FrameDuration
+	}
+	return &LeadPacer{
+		leadFrames: leadFrames,
+		pace:       pace,
+		sleepFn:    time.Sleep,
+	}
+}
+
+// SetSleep overrides the sleep function for deterministic unit tests.
+func (p *LeadPacer) SetSleep(fn func(time.Duration)) {
+	p.mu.Lock()
+	p.sleepFn = fn
+	p.mu.Unlock()
+}
+
+// SendLead emits the leading zero frames once if not already sent.
+func (p *LeadPacer) SendLead(ctx context.Context, emit func([]int16) error) error {
+	p.mu.Lock()
+	if p.sent {
+		p.mu.Unlock()
+		return nil
+	}
+	p.sent = true
+	lead := p.leadFrames
+	pace := p.pace
+	sleep := p.sleepFn
+	p.mu.Unlock()
+
+	zero := make([]int16, FrameSamples)
+	for i := range lead {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := emit(zero); err != nil {
+			return err
+		}
+		if i+1 < lead && pace > 0 && sleep != nil {
+			sleep(pace)
+		}
+	}
+	return nil
+}
+
+// Reset allows the pacer to emit leading silence again on a new session.
+func (p *LeadPacer) Reset() {
+	p.mu.Lock()
+	p.sent = false
+	p.mu.Unlock()
+}
+
+// MyGoCapture wraps github.com/egoist/mygo/plugins/audiocapture with PresetSpeech
+// and exact 320-sample (20 ms) frame slicing.
+type MyGoCapture struct {
+	DeviceID string
+	Backend  audiocapture.Backend // optional override for testing
+
+	mu      sync.Mutex
+	rec     *audiocapture.Recorder
+	running bool
+}
+
+// NewMyGoCapture constructs a microphone Capture using mygo's audiocapture plugin.
+func NewMyGoCapture(deviceID string) *MyGoCapture {
+	return &MyGoCapture{DeviceID: deviceID}
+}
+
+// Start opens and starts the microphone stream, emitting exact 320-sample frames.
+func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level float32)) error {
+	c.mu.Lock()
+	if c.running {
+		c.mu.Unlock()
+		return nil
+	}
+
+	var sliceMu sync.Mutex
+	pending := make([]int16, 0, FrameSamples*2)
+	var scratch []int16
+
+	rec, err := audiocapture.Open(audiocapture.Options{
+		DeviceID:      c.DeviceID,
+		Backend:       c.Backend,
+		Format:        audiocapture.PresetSpeech,
+		FrameDuration: FrameDuration,
+		OnSamples: func(samples []float32, _ audiocapture.FrameInfo) {
+			sliceMu.Lock()
+			scratch = Float32ToPCM16(samples, scratch)
+			pending = append(pending, scratch...)
+			for len(pending) >= FrameSamples {
+				frame := make([]int16, FrameSamples)
+				copy(frame, pending[:FrameSamples])
+				remaining := copy(pending, pending[FrameSamples:])
+				pending = pending[:remaining]
+				level, _ := ComputeLevelDBFS(frame)
+				sliceMu.Unlock()
+				if onFrame != nil {
+					onFrame(frame, level)
+				}
+				sliceMu.Lock()
+			}
+			sliceMu.Unlock()
+		},
+	})
+	if err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	if err := rec.Start(); err != nil {
+		_ = rec.Close()
+		c.mu.Unlock()
+		return err
+	}
+	c.rec = rec
+	c.running = true
+	c.mu.Unlock()
+
+	if ctx != nil {
+		go func() {
+			<-ctx.Done()
+			_ = c.Stop()
+		}()
+	}
+	return nil
+}
+
+// Stop stops and closes the underlying audiocapture recorder.
+func (c *MyGoCapture) Stop() error {
+	c.mu.Lock()
+	rec := c.rec
+	c.rec = nil
+	c.running = false
+	c.mu.Unlock()
+	if rec != nil {
+		return rec.Close()
+	}
+	return nil
+}
+
+// FakeCapture is a deterministic in-memory Capture for unit tests.
+type FakeCapture struct {
+	mu      sync.Mutex
+	onFrame func(pcm []int16, level float32)
+	started bool
+	stopped bool
+}
+
+// NewFakeCapture creates a FakeCapture.
+func NewFakeCapture() *FakeCapture {
+	return &FakeCapture{}
+}
+
+// Start registers the frame callback.
+func (f *FakeCapture) Start(_ context.Context, onFrame func(pcm []int16, level float32)) error {
+	f.mu.Lock()
+	f.onFrame = onFrame
+	f.started = true
+	f.stopped = false
+	f.mu.Unlock()
+	return nil
+}
+
+// Stop clears the frame callback and marks capture stopped.
+func (f *FakeCapture) Stop() error {
+	f.mu.Lock()
+	f.started = false
+	f.stopped = true
+	f.onFrame = nil
+	f.mu.Unlock()
+	return nil
+}
+
+// PushFrame injects a PCM16 frame and computes its RMS dBFS level.
+func (f *FakeCapture) PushFrame(pcm []int16) {
+	f.mu.Lock()
+	cb := f.onFrame
+	f.mu.Unlock()
+	if cb != nil {
+		level, _ := ComputeLevelDBFS(pcm)
+		cb(pcm, level)
+	}
+}
+
+// PushLevel injects a silent frame paired with an explicit level (for fast state-machine tests).
+func (f *FakeCapture) PushLevel(level float32) {
+	f.mu.Lock()
+	cb := f.onFrame
+	f.mu.Unlock()
+	if cb != nil {
+		cb(make([]int16, FrameSamples), level)
+	}
+}
+
+// IsRunning reports whether Start has been called without a matching Stop.
+func (f *FakeCapture) IsRunning() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.started && !f.stopped
+}

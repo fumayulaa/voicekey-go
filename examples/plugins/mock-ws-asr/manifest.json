@@ -1,0 +1,24 @@
+{
+  "id": "mock-ws-asr",
+  "name": "Mock WebSocket ASR",
+  "version": "1.0.0",
+  "api": "^1",
+  "kind": "asr",
+  "description": "Reference Go WASI reactor streaming ASR plugin",
+  "enabled": false,
+  "sha256": "fd8723ba72cbd4741baf9e1d02e8dbf0bc60dc05cb1f5a852bf795fad991f6d2",
+  "audio": {
+    "codec": "pcm16",
+    "sample_rate": 16000,
+    "frame_ms": 20
+  },
+  "auth": {
+    "type": "none"
+  },
+  "net": {
+    "allowed_hosts": [
+      "127.0.0.1",
+      "localhost"
+    ]
+  }
+}
