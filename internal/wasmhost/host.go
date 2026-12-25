@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ const (
 	SessionScratchBytes  = 4096
 	FrameFlagIsLast      = uint32(1 << 0)
 	FrameFlagIsRawBytes  = uint32(1 << 1)
+	DefaultActorCallTime = 30 * time.Second
 )
 
 // Options configures a WASM host Runtime.
@@ -118,6 +120,7 @@ type WSConnectResponseDTO struct {
 }
 
 type actorCmd struct {
+	ctx  context.Context
 	fn   func(ctx context.Context, mod api.Module) error
 	done chan error
 }
@@ -142,6 +145,8 @@ type PluginProvider struct {
 	sessionOn  atomic.Bool
 	httpCalls  atomic.Int64
 	metrics    LoadMetrics
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
 	cmdCh      chan actorCmd
 	wsNotify   chan struct{}
 	stopCh     chan struct{}
@@ -161,6 +166,51 @@ type PluginProvider struct {
 	scratchCap uint32
 }
 
+// IntersectAllowedHosts intersects guest-reported hosts against the host-approved manifest allowlist.
+// The host-approved allowlist is always the strict upper bound: if hostAllowed is empty, outbound
+// network access remains completely denied regardless of what the guest self-reports.
+func IntersectAllowedHosts(hostAllowed, guestReported []string, allowLocalhost bool) []string {
+	if len(hostAllowed) == 0 {
+		return nil
+	}
+	if len(guestReported) == 0 {
+		cp := make([]string, len(hostAllowed))
+		copy(cp, hostAllowed)
+		return cp
+	}
+	hostPol := NewSecurityPolicy(hostAllowed, allowLocalhost)
+	var narrowed []string
+	seen := make(map[string]bool, len(guestReported))
+	for _, gh := range guestReported {
+		g := strings.ToLower(strings.TrimSpace(gh))
+		if g == "" || seen[g] {
+			continue
+		}
+		if strings.HasPrefix(g, "*.") {
+			// A guest wildcard is allowed only if the exact same or broader wildcard exists in hostAllowed.
+			suffix := g[1:] // ".example.com"
+			allowed := false
+			for _, hh := range hostAllowed {
+				h := strings.ToLower(strings.TrimSpace(hh))
+				if h == g || (strings.HasPrefix(h, "*.") && strings.HasSuffix(suffix, h[1:])) {
+					allowed = true
+					break
+				}
+			}
+			if allowed {
+				seen[g] = true
+				narrowed = append(narrowed, g)
+			}
+			continue
+		}
+		if hostPol.isHostAllowed(g) {
+			seen[g] = true
+			narrowed = append(narrowed, g)
+		}
+	}
+	return narrowed
+}
+
 // LoadPlugin compiles, instantiates (reactor mode), and wraps a WASM plugin as a vktypes.Provider.
 func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedManifest vktypes.PluginManifest) (*PluginProvider, error) {
 	r.mu.Lock()
@@ -173,6 +223,14 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	if len(wasmBytes) == 0 {
 		return nil, errors.New("wasmhost: empty wasm module")
 	}
+	if expectedManifest.ID != "" {
+		if err := ValidatePluginID(expectedManifest.ID); err != nil {
+			return nil, err
+		}
+	}
+
+	hostApprovedHosts := append([]string(nil), expectedManifest.Net.AllowedHosts...)
+
 	cfg := wazero.NewRuntimeConfig().
 		WithCompilationCache(r.cache).
 		WithMemoryLimitPages(r.opts.MemoryLimitPages).
@@ -185,16 +243,20 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 		return nil, fmt.Errorf("instantiate wasi: %w", err)
 	}
 
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+
 	p := &PluginProvider{
-		rt:        wRT,
-		manifest:  expectedManifest,
-		pluginID:  expectedManifest.ID,
-		dataDir:   r.opts.DataDir,
-		policy:    NewSecurityPolicy(expectedManifest.Net.AllowedHosts, r.opts.AllowLocalhostForTest),
-		cmdCh:     make(chan actorCmd, 64),
-		wsNotify:  make(chan struct{}, 1),
-		stopCh:    make(chan struct{}),
-		stoppedCh: make(chan struct{}),
+		rt:         wRT,
+		manifest:   expectedManifest,
+		pluginID:   expectedManifest.ID,
+		dataDir:    r.opts.DataDir,
+		policy:     NewSecurityPolicy(hostApprovedHosts, r.opts.AllowLocalhostForTest),
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
+		cmdCh:      make(chan actorCmd, 64),
+		wsNotify:   make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
+		stoppedCh:  make(chan struct{}),
 	}
 	p.ws = newWSManager(p.policy, func() {
 		select {
@@ -204,6 +266,7 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	})
 
 	if err := p.instantiateHostModule(ctx); err != nil {
+		lifeCancel()
 		_ = wRT.Close(ctx)
 		return nil, err
 	}
@@ -211,6 +274,7 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	t0 := time.Now()
 	compiled, err := wRT.CompileModule(ctx, wasmBytes)
 	if err != nil {
+		lifeCancel()
 		_ = wRT.Close(ctx)
 		return nil, fmt.Errorf("compile wasm: %w", err)
 	}
@@ -229,6 +293,7 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	}
 	mod, err := wRT.InstantiateModule(ctx, compiled, modCfg)
 	if err != nil {
+		lifeCancel()
 		_ = wRT.Close(ctx)
 		return nil, fmt.Errorf("instantiate wasm: %w", err)
 	}
@@ -247,6 +312,7 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	p.fnCancel = mod.ExportedFunction("vk_session_cancel")
 
 	if p.fnAlloc == nil || p.fnDealloc == nil {
+		lifeCancel()
 		_ = wRT.Close(ctx)
 		return nil, errors.New("wasm plugin missing required vk_alloc/vk_dealloc exports")
 	}
@@ -254,34 +320,38 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 	if expectedManifest.ID != "" {
 		kv, err := NewKVStore(r.opts.DataDir, expectedManifest.ID)
 		if err != nil {
+			lifeCancel()
 			_ = wRT.Close(ctx)
 			return nil, err
 		}
 		p.kv = kv
-		logPath := filepath.Join(r.opts.DataDir, "logs", "plugins", expectedManifest.ID+".log")
-		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
-			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-				p.logFile = f
+		logsRoot := filepath.Join(r.opts.DataDir, "logs", "plugins")
+		if logPath, err := ContainedJoin(logsRoot, expectedManifest.ID+".log"); err == nil {
+			if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
+				if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+					p.logFile = f
+				}
 			}
 		}
 	}
 
 	go p.actorLoop()
 
-	// Refresh manifest metadata from guest if exported, while preserving caller-verified allowed_hosts & sha256.
+	// Refresh descriptive metadata from guest if exported, while enforcing host-approved
+	// allowed_hosts as the strict upper bound (guest can only narrow, never expand).
 	if p.fnManifest != nil {
-		_ = p.execActor(ctx, func(ctx context.Context, mod api.Module) error {
-			res, err := p.fnManifest.Call(ctx)
+		_ = p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+			res, err := p.fnManifest.Call(callCtx)
 			if err != nil || len(res) == 0 || res[0] == 0 {
 				return err
 			}
-			b, err := p.readAndFreeGuest(ctx, res[0])
+			b, err := p.readAndFreeGuest(callCtx, res[0])
 			if err != nil || len(b) == 0 {
 				return err
 			}
 			var gm vktypes.PluginManifest
 			if err := json.Unmarshal(b, &gm); err == nil {
-				if p.manifest.ID == "" {
+				if p.manifest.ID == "" && ValidatePluginID(gm.ID) == nil {
 					p.manifest.ID = gm.ID
 					p.pluginID = gm.ID
 				}
@@ -297,11 +367,10 @@ func (r *Runtime) LoadPlugin(ctx context.Context, wasmBytes []byte, expectedMani
 				if p.manifest.Kind == "" {
 					p.manifest.Kind = gm.Kind
 				}
-				if len(p.manifest.Net.AllowedHosts) == 0 && len(gm.Net.AllowedHosts) > 0 {
-					p.manifest.Net.AllowedHosts = gm.Net.AllowedHosts
-					p.policy = NewSecurityPolicy(gm.Net.AllowedHosts, r.opts.AllowLocalhostForTest)
-					p.ws.policy = p.policy
-				}
+				effectiveHosts := IntersectAllowedHosts(hostApprovedHosts, gm.Net.AllowedHosts, r.opts.AllowLocalhostForTest)
+				p.manifest.Net.AllowedHosts = effectiveHosts
+				p.policy = NewSecurityPolicy(effectiveHosts, r.opts.AllowLocalhostForTest)
+				p.ws.policy = p.policy
 				if p.manifest.Audio.SampleRate == 0 {
 					p.manifest.Audio = gm.Audio
 				}
@@ -323,30 +392,66 @@ func (p *PluginProvider) Metrics() LoadMetrics {
 	return m
 }
 
+// deriveCallContext binds a single WASM guest invocation to both the plugin lifecycle
+// context and the caller's context/deadline (defaulting to DefaultActorCallTime).
+func (p *PluginProvider) deriveCallContext(callerCtx context.Context) (context.Context, context.CancelFunc) {
+	if callerCtx == nil {
+		return context.WithTimeout(p.lifeCtx, DefaultActorCallTime)
+	}
+	var callCtx context.Context
+	var cancel context.CancelFunc
+	if dl, ok := callerCtx.Deadline(); ok {
+		callCtx, cancel = context.WithDeadline(p.lifeCtx, dl)
+	} else {
+		callCtx, cancel = context.WithTimeout(p.lifeCtx, DefaultActorCallTime)
+	}
+	stopLink := context.AfterFunc(callerCtx, cancel)
+	return callCtx, func() {
+		stopLink()
+		cancel()
+	}
+}
+
 func (p *PluginProvider) actorLoop() {
 	defer close(p.stoppedCh)
 	for {
 		select {
 		case <-p.stopCh:
-			p.freeScratch(context.Background())
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			p.freeScratch(cleanCtx)
+			cancel()
+			return
+		case <-p.lifeCtx.Done():
 			return
 		case cmd := <-p.cmdCh:
-			err := cmd.fn(context.Background(), p.mod)
+			callCtx, cancel := p.deriveCallContext(cmd.ctx)
+			err := cmd.fn(callCtx, p.mod)
+			cancel()
 			cmd.done <- err
 		case <-p.wsNotify:
 			if p.sessionOn.Load() && p.fnFrame != nil {
-				_, _ = p.fnFrame.Call(context.Background(), 0, 0, 0, 0)
+				callCtx, cancel := context.WithTimeout(p.lifeCtx, 5*time.Second)
+				_, _ = p.fnFrame.Call(callCtx, 0, 0, 0, 0)
+				cancel()
 			}
 		}
 	}
 }
 
 func (p *PluginProvider) execActor(ctx context.Context, fn func(ctx context.Context, mod api.Module) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	done := make(chan error, 1)
-	cmd := actorCmd{fn: fn, done: done}
+	cmd := actorCmd{ctx: ctx, fn: fn, done: done}
 	select {
 	case p.cmdCh <- cmd:
 	case <-p.stopCh:
+		return errors.New("plugin closed")
+	case <-p.lifeCtx.Done():
 		return errors.New("plugin closed")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -355,6 +460,8 @@ func (p *PluginProvider) execActor(ctx context.Context, fn func(ctx context.Cont
 	case err := <-done:
 		return err
 	case <-p.stopCh:
+		return errors.New("plugin closed")
+	case <-p.lifeCtx.Done():
 		return errors.New("plugin closed")
 	case <-ctx.Done():
 		return ctx.Err()
@@ -717,8 +824,10 @@ func (p *PluginProvider) Init(cfg map[string]any, auth string) error {
 	if p.fnInit == nil {
 		return nil
 	}
-	return p.execActor(context.Background(), func(ctx context.Context, _ api.Module) error {
-		res, err := p.fnInit.Call(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		res, err := p.fnInit.Call(callCtx)
 		if err != nil {
 			return err
 		}
@@ -734,8 +843,8 @@ func (p *PluginProvider) Prewarm(ctx context.Context) error {
 	if p.fnPrewarm == nil {
 		return nil
 	}
-	return p.execActor(ctx, func(ctx context.Context, _ api.Module) error {
-		res, err := p.fnPrewarm.Call(ctx)
+	return p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		res, err := p.fnPrewarm.Call(callCtx)
 		if err != nil {
 			return err
 		}
@@ -754,8 +863,8 @@ func (p *PluginProvider) VerifyAuth(ctx context.Context, auth string) error {
 	if p.fnVerify == nil {
 		return nil
 	}
-	return p.execActor(ctx, func(ctx context.Context, _ api.Module) error {
-		res, err := p.fnVerify.Call(ctx)
+	return p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		res, err := p.fnVerify.Call(callCtx)
 		if err != nil {
 			return err
 		}
@@ -773,12 +882,12 @@ func (p *PluginProvider) StartSession(ctx context.Context, sessionID string, onE
 	p.onEvent = onEvent
 	p.stateMu.Unlock()
 
-	err := p.execActor(ctx, func(ctx context.Context, _ api.Module) error {
-		if _, err := p.ensureScratch(ctx, SessionScratchBytes); err != nil {
+	err := p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		if _, err := p.ensureScratch(callCtx, SessionScratchBytes); err != nil {
 			return err
 		}
 		if p.fnStart != nil {
-			res, err := p.fnStart.Call(ctx)
+			res, err := p.fnStart.Call(callCtx)
 			if err != nil {
 				return err
 			}
@@ -795,21 +904,35 @@ func (p *PluginProvider) StartSession(ctx context.Context, sessionID string, onE
 	return &pluginSession{p: p}, nil
 }
 
-// Close shuts down WebSockets, actor goroutine, log file, and wazero runtime.
+// Close cancels any in-flight guest call via lifeCancel, shuts down WebSockets,
+// terminates the actor goroutine, closes the log file, and releases the wazero runtime.
 func (p *PluginProvider) Close() error {
 	var err error
 	p.closeOnce.Do(func() {
 		p.sessionOn.Store(false)
 		p.ws.closeAll()
+		// Cancel lifecycle context FIRST so any blocked guest call aborts via WithCloseOnContextDone(true).
+		if p.lifeCancel != nil {
+			p.lifeCancel()
+		}
 		close(p.stopCh)
-		<-p.stoppedCh
+		select {
+		case <-p.stoppedCh:
+			err = p.rt.Close(context.Background())
+		case <-time.After(500 * time.Millisecond):
+			// Force-close wazero runtime to interrupt unresponsive guest execution, then drain stoppedCh.
+			err = p.rt.Close(context.Background())
+			select {
+			case <-p.stoppedCh:
+			case <-time.After(time.Second):
+			}
+		}
 		p.logMu.Lock()
 		if p.logFile != nil {
 			_ = p.logFile.Close()
 			p.logFile = nil
 		}
 		p.logMu.Unlock()
-		err = p.rt.Close(context.Background())
 	})
 	return err
 }
@@ -841,11 +964,11 @@ func (s *pluginSession) PushFrame(ctx context.Context, frame vktypes.EncodedFram
 		flags |= FrameFlagIsLast
 	}
 
-	return s.p.execActor(ctx, func(ctx context.Context, mod api.Module) error {
+	return s.p.execActor(ctx, func(callCtx context.Context, mod api.Module) error {
 		var ptr uint32
 		if len(payload) > 0 {
 			var err error
-			ptr, err = s.p.ensureScratch(ctx, uint32(len(payload)))
+			ptr, err = s.p.ensureScratch(callCtx, uint32(len(payload)))
 			if err != nil {
 				return err
 			}
@@ -853,7 +976,7 @@ func (s *pluginSession) PushFrame(ctx context.Context, frame vktypes.EncodedFram
 				return errors.New("failed writing audio frame to guest memory")
 			}
 		}
-		res, err := s.p.fnFrame.Call(ctx, uint64(ptr), uint64(len(payload)), uint64(flags), uint64(frame.FinalRange))
+		res, err := s.p.fnFrame.Call(callCtx, uint64(ptr), uint64(len(payload)), uint64(flags), uint64(frame.FinalRange))
 		if err != nil {
 			return err
 		}
@@ -872,8 +995,8 @@ func (s *pluginSession) Finish(ctx context.Context) error {
 	if s.p.fnFinish == nil {
 		return nil
 	}
-	return s.p.execActor(ctx, func(ctx context.Context, _ api.Module) error {
-		res, err := s.p.fnFinish.Call(ctx)
+	return s.p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		res, err := s.p.fnFinish.Call(callCtx)
 		if err != nil {
 			return err
 		}
@@ -892,8 +1015,10 @@ func (s *pluginSession) Cancel() error {
 	if s.p.fnCancel == nil {
 		return nil
 	}
-	return s.p.execActor(context.Background(), func(ctx context.Context, _ api.Module) error {
-		_, err := s.p.fnCancel.Call(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return s.p.execActor(ctx, func(callCtx context.Context, _ api.Module) error {
+		_, err := s.p.fnCancel.Call(callCtx)
 		return err
 	})
 }

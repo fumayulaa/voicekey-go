@@ -17,6 +17,10 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
 
+// ErrSessionBusy is returned when StartSession or StartCompare is invoked while an active
+// dictation/recognition session is already in progress.
+var ErrSessionBusy = errors.New("controller: session already active")
+
 // Default timeouts matching VoiceKey's controller.rs.
 const (
 	DefaultPostSpeechSilence = 1500 * time.Millisecond
@@ -192,6 +196,7 @@ type Controller struct {
 
 	mode         Mode
 	recording    bool
+	prewarming   bool
 	autoStop     bool
 	heardVoice   bool
 	startedAt    time.Time
@@ -375,10 +380,11 @@ func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) e
 // Prewarm starts buffering microphone audio into the 1s preroll ring and prewarms active providers.
 func (c *Controller) Prewarm(ctx context.Context) {
 	c.mu.Lock()
-	if c.recording {
+	if c.recording || c.mode != ModeIdle {
 		c.mu.Unlock()
 		return
 	}
+	c.prewarming = true
 	targets := c.selectProvidersLocked(false)
 	capDev := c.capture
 	c.mu.Unlock()
@@ -398,6 +404,10 @@ func (c *Controller) Prewarm(ctx context.Context) {
 // StartSession begins Single or Pick dictation.
 func (c *Controller) StartSession(ctx context.Context, autoStop bool) error {
 	c.mu.Lock()
+	if c.recording || c.mode != ModeIdle {
+		c.mu.Unlock()
+		return ErrSessionBusy
+	}
 	targets := c.selectProvidersLocked(false)
 	if len(targets) == 0 {
 		c.mu.Unlock()
@@ -413,6 +423,10 @@ func (c *Controller) StartSession(ctx context.Context, autoStop bool) error {
 // StartCompare begins a side-by-side multi-engine latency benchmark.
 func (c *Controller) StartCompare(ctx context.Context, providerIDs []string) error {
 	c.mu.Lock()
+	if c.recording || c.mode != ModeIdle {
+		c.mu.Unlock()
+		return ErrSessionBusy
+	}
 	var targets []vktypes.Provider
 	for _, id := range providerIDs {
 		if p, ok := c.providers[id]; ok {
@@ -471,6 +485,7 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	now := c.nowFn()
 	c.mode = mode
 	c.recording = true
+	c.prewarming = false
 	c.autoStop = autoStop
 	c.heardVoice = false
 	c.startedAt = now
@@ -483,7 +498,7 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	if c.backend != nil {
 		c.frontApp = c.backend.FrontApplication()
 		if mode == ModeSingle && c.settings.StreamTyping {
-			c.typer = platform.NewTyper(c.backend)
+			c.typer = platform.NewTyperForTarget(c.backend, c.frontApp)
 		} else {
 			c.typer = nil
 		}
@@ -497,8 +512,6 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	c.sessionCt = sessCtx
 	c.sessionCn = sessCancel
-
-	prerollFrames := c.preroll.Drain()
 
 	type pendingStart struct {
 		idx  int
@@ -547,11 +560,35 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 			continue
 		}
 		c.sessions[slotIdx].session = sess
-		slotCopy := c.sessions[slotIdx]
 		c.mu.Unlock()
+	}
 
-		for fIdx, frame := range prerollFrames {
-			c.sendPCMToSlot(sessCtx, &slotCopy, frame, uint32(fIdx))
+	// Atomically promote capture sink from preroll -> live FIRST, then drain preroll
+	// to active sessions so live frames after promotion are never trapped in preroll.
+	if capture != nil {
+		_ = capture.Start(sessCtx, func(pcm []int16, level float32) {
+			c.onAudioFrame(gen, pcm, level)
+		})
+	}
+
+	prerollFrames := c.preroll.Drain()
+	if len(prerollFrames) > 0 {
+		c.mu.Lock()
+		if c.gen == gen {
+			slots := make([]sessionSlot, len(c.sessions))
+			copy(slots, c.sessions)
+			c.mu.Unlock()
+			for fIdx, frame := range prerollFrames {
+				for i := range slots {
+					if slots[i].session != nil && !slots[i].done {
+						if !c.sendPCMToSlot(sessCtx, gen, i, &slots[i], frame, uint32(fIdx+1)) {
+							slots[i].done = true
+						}
+					}
+				}
+			}
+		} else {
+			c.mu.Unlock()
 		}
 	}
 
@@ -560,12 +597,6 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	}
 	c.emitHud(0, "", "")
 	c.emitPick()
-
-	if capture != nil {
-		_ = capture.Start(sessCtx, func(pcm []int16, level float32) {
-			c.onAudioFrame(gen, pcm, level)
-		})
-	}
 	return nil
 }
 
@@ -598,7 +629,7 @@ func (c *Controller) onAudioFrame(gen uint64, pcm []int16, level float32) {
 
 	for i := range slots {
 		if slots[i].session != nil && !slots[i].done {
-			c.sendPCMToSlot(ctx, &slots[i], pcm, seq)
+			c.sendPCMToSlot(ctx, gen, i, &slots[i], pcm, seq)
 		}
 	}
 	c.emitHud(level, "", "")
@@ -608,7 +639,10 @@ func (c *Controller) onAudioFrame(gen uint64, pcm []int16, level float32) {
 	}
 }
 
-func (c *Controller) sendPCMToSlot(ctx context.Context, slot *sessionSlot, pcm []int16, seq uint32) {
+// sendPCMToSlot encodes and pushes one PCM16 frame to slot. On Opus encode failure or
+// PushFrame failure, it terminates that provider slot with EventError semantics rather
+// than fabricating raw PCM16 packets as Opus bytes.
+func (c *Controller) sendPCMToSlot(ctx context.Context, gen uint64, slotIdx int, slot *sessionSlot, pcm []int16, seq uint32) bool {
 	spec := slot.provider.Manifest().Audio
 	pcmCopy := make([]int16, len(pcm))
 	copy(pcmCopy, pcm)
@@ -617,18 +651,49 @@ func (c *Controller) sendPCMToSlot(ctx context.Context, slot *sessionSlot, pcm [
 		Seq:   seq,
 		PCM16: pcmCopy,
 	}
-	if spec.Codec == vktypes.CodecOpus && c.opusEncode != nil {
-		data, finalRange, err := c.opusEncode(ctx, spec, pcmCopy)
-		if err == nil {
-			frame.RawBytes = data
-			frame.FinalRange = finalRange
-		} else {
-			frame.RawBytes = pcm16ToBytes(pcmCopy)
+	if spec.Codec == vktypes.CodecOpus {
+		if c.opusEncode == nil {
+			c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, errors.New("opus encoder unavailable"))
+			return false
 		}
+		data, finalRange, err := c.opusEncode(ctx, spec, pcmCopy)
+		if err != nil {
+			c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, fmt.Errorf("opus encode: %w", err))
+			return false
+		}
+		frame.RawBytes = data
+		frame.FinalRange = finalRange
 	} else {
 		frame.RawBytes = pcm16ToBytes(pcmCopy)
 	}
-	_ = slot.session.PushFrame(ctx, frame)
+
+	if err := slot.session.PushFrame(ctx, frame); err != nil {
+		c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, err)
+		return false
+	}
+	return true
+}
+
+func (c *Controller) failProviderSlot(gen uint64, slotIdx int, providerID string, err error) {
+	c.mu.Lock()
+	if c.gen != gen || slotIdx < 0 || slotIdx >= len(c.sessions) {
+		c.mu.Unlock()
+		return
+	}
+	if c.sessions[slotIdx].done {
+		c.mu.Unlock()
+		return
+	}
+	sess := c.sessions[slotIdx].session
+	c.mu.Unlock()
+	if sess != nil {
+		_ = sess.Cancel()
+	}
+	c.handleTranscriptEvent(gen, slotIdx, vktypes.TranscriptEvent{
+		ProviderID: providerID,
+		Type:       vktypes.EventError,
+		Message:    err.Error(),
+	})
 }
 
 func pcm16ToBytes(pcm []int16) []byte {
@@ -648,6 +713,7 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 		return nil
 	}
 	c.recording = false
+	c.prewarming = false
 	c.stoppedAt = c.nowFn()
 	gen := c.gen
 	c.timeoutToken++
@@ -714,6 +780,16 @@ func (c *Controller) playChimeAfterDuckRestore(ev audio.SoundEvent) {
 	})
 }
 
+func pasteOrTypeText(ctx context.Context, backend platform.Backend, text string) error {
+	if backend == nil || text == "" {
+		return nil
+	}
+	if err := backend.PasteText(ctx, text); err != nil {
+		return backend.TypeText(text)
+	}
+	return nil
+}
+
 func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.TranscriptEvent) {
 	c.mu.Lock()
 	if c.gen != gen || slotIdx >= len(c.sessions) {
@@ -721,6 +797,10 @@ func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.T
 		return
 	}
 	slot := &c.sessions[slotIdx]
+	if slot.done {
+		c.mu.Unlock()
+		return
+	}
 	row := &c.rows[slot.rowIdx]
 
 	if ev.Type == vktypes.EventError || ev.Type == vktypes.EventAuthExpired {
@@ -840,7 +920,7 @@ func (c *Controller) onRowUpdated(gen uint64) {
 
 	if mode == ModeSingle && allDone {
 		if singleText != "" && !streamTyping && backend != nil {
-			_ = backend.PasteText(context.Background(), singleText)
+			_ = pasteOrTypeText(context.Background(), backend, singleText)
 		} else if singleErr != "" {
 			c.playChimeAfterDuckRestore(audio.SoundError)
 		}
@@ -958,7 +1038,7 @@ func (c *Controller) HandlePickKey(ctx context.Context, sp platform.Special) err
 }
 
 // ChooseCandidate cancels Jev, restores the foreground app (with 80ms delay),
-// and pastes the selected candidate text.
+// and pastes (or falls back to typing) the selected candidate text.
 func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 	c.mu.Lock()
 	if c.mode != ModePick || idx < 0 || idx >= len(c.rows) {
@@ -981,7 +1061,7 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 			sleep(FocusRestoreDelay)
 		}
 		if text != "" {
-			if err := backend.PasteText(ctx, text); err != nil {
+			if err := pasteOrTypeText(ctx, backend, text); err != nil {
 				return err
 			}
 		}
@@ -990,12 +1070,15 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 	return nil
 }
 
-// CancelSession aborts capture, cancels provider sessions, restores volume, and returns to Idle.
+// CancelSession aborts capture (including prewarm capture), cancels provider sessions,
+// restores volume, and returns to Idle.
 func (c *Controller) CancelSession() {
 	c.mu.Lock()
+	wasActive := c.recording || c.prewarming || c.mode != ModeIdle
 	c.gen++
 	c.jevToken++
 	c.recording = false
+	c.prewarming = false
 	c.mode = ModeIdle
 	c.cancelTimersLocked()
 	capture := c.capture
@@ -1008,9 +1091,10 @@ func (c *Controller) CancelSession() {
 	c.sessions = nil
 	c.mu.Unlock()
 
-	if capture != nil {
+	if wasActive && capture != nil {
 		_ = capture.Stop()
 	}
+	c.preroll.Drain()
 	if ducked && ducker != nil {
 		ducker.SetActive(false)
 	}
@@ -1043,6 +1127,7 @@ func (c *Controller) finishToIdle(gen uint64) {
 	c.cancelTimersLocked()
 	c.mode = ModeIdle
 	c.recording = false
+	c.prewarming = false
 	if c.sessionCn != nil {
 		c.sessionCn()
 		c.sessionCn = nil

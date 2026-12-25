@@ -325,7 +325,9 @@ func TestBaiduProviderMock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = sess.PushFrame(context.Background(), vktypes.EncodedFrame{RawBytes: []byte{1, 2, 3}, FinalRange: 0x12345678})
+	if err := sess.PushFrame(context.Background(), vktypes.EncodedFrame{RawBytes: make([]byte, 80), FinalRange: 0x12345678}); err != nil {
+		t.Fatal(err)
+	}
 	if err := sess.Finish(context.Background()); err != nil {
 		t.Fatal(err)
 	}

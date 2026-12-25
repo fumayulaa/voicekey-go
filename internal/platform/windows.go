@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -37,8 +38,17 @@ const (
 	vkControl = 0x11
 	vkV       = 0x56
 
+	cfBitmap         = 2
+	cfMetafilePict   = 3
+	cfPalette        = 9
 	cfUnicodeText    = 13
+	cfEnhMetafile    = 14
+	cfDspBitmap      = 0x0082
+	cfDspMetafile    = 0x0083
+	cfDspEnhMetafile = 0x008E
+
 	gmemMoveable     = 0x0002
+	hwndMessage      = ^uintptr(2) // HWND_MESSAGE = (HWND)-3
 	mapvkVKToChar    = 2
 	tokenElevation   = 20
 	coinitApartment  = 0x2
@@ -46,6 +56,8 @@ const (
 	eRender          = 0
 	eMultimedia      = 1
 	processQueryInfo = 0x1000
+
+	maxClipboardSnapshotBytes = 32 * 1024 * 1024 // 32 MiB cap for multi-format clipboard backup
 )
 
 type kbdLLHookStruct struct {
@@ -81,57 +93,104 @@ type winInput struct {
 	pad [8]byte
 }
 
+type winClipboardEntry struct {
+	format uint32
+	data   []byte
+}
+
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	ole32    = windows.NewLazySystemDLL("ole32.dll")
 	advapi32 = windows.NewLazySystemDLL("advapi32.dll")
 
-	procSetWindowsHookExW      = user32.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHookEx    = user32.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx         = user32.NewProc("CallNextHookEx")
-	procGetMessageW            = user32.NewProc("GetMessageW")
-	procTranslateMessage       = user32.NewProc("TranslateMessage")
-	procDispatchMessageW       = user32.NewProc("DispatchMessageW")
-	procPostThreadMessageW     = user32.NewProc("PostThreadMessageW")
-	procSendInput              = user32.NewProc("SendInput")
-	procMapVirtualKeyW         = user32.NewProc("MapVirtualKeyW")
-	procGetForegroundWindow    = user32.NewProc("GetForegroundWindow")
-	procSetForegroundWindow    = user32.NewProc("SetForegroundWindow")
-	procGetWindowThreadPID     = user32.NewProc("GetWindowThreadProcessId")
-	procOpenClipboard          = user32.NewProc("OpenClipboard")
-	procCloseClipboard         = user32.NewProc("CloseClipboard")
-	procEmptyClipboard         = user32.NewProc("EmptyClipboard")
-	procGetClipboardData       = user32.NewProc("GetClipboardData")
-	procSetClipboardData       = user32.NewProc("SetClipboardData")
-	procGetClipboardSeqNumber  = user32.NewProc("GetClipboardSequenceNumber")
-	procGlobalAlloc            = kernel32.NewProc("GlobalAlloc")
-	procGlobalLock             = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock           = kernel32.NewProc("GlobalUnlock")
-	procGlobalFree             = kernel32.NewProc("GlobalFree")
-	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
-	procGetCurrentThreadID     = kernel32.NewProc("GetCurrentThreadId")
-	procCoInitializeEx         = ole32.NewProc("CoInitializeEx")
-	procCoUninitialize         = ole32.NewProc("CoUninitialize")
-	procCoCreateInstance       = ole32.NewProc("CoCreateInstance")
-	procCoTaskMemFree          = ole32.NewProc("CoTaskMemFree")
-	procOpenProcessToken       = advapi32.NewProc("OpenProcessToken")
-	procGetTokenInformation    = advapi32.NewProc("GetTokenInformation")
-	winCallbackOnce            sync.Once
-	winLLCallbackPtr           uintptr
-	winHookMu                  sync.Mutex
-	winActiveHook              HookFunc
-	winKeyDown                 [256]bool
-	winHookHandle              atomic.Uintptr
-	clsidMMDeviceEnumerator    = windows.GUID{Data1: 0xBCDE0395, Data2: 0xE52F, Data3: 0x467C, Data4: [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
-	iidIMMDeviceEnumerator     = windows.GUID{Data1: 0xA95664D2, Data2: 0x9614, Data3: 0x4F35, Data4: [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
-	iidIAudioEndpointVolume    = windows.GUID{Data1: 0x5CDF2C82, Data2: 0x841E, Data3: 0x4546, Data4: [8]byte{0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}}
+	procSetWindowsHookExW     = user32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx   = user32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx        = user32.NewProc("CallNextHookEx")
+	procGetMessageW           = user32.NewProc("GetMessageW")
+	procTranslateMessage      = user32.NewProc("TranslateMessage")
+	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
+	procPostThreadMessageW    = user32.NewProc("PostThreadMessageW")
+	procSendInput             = user32.NewProc("SendInput")
+	procMapVirtualKeyW        = user32.NewProc("MapVirtualKeyW")
+	procGetForegroundWindow   = user32.NewProc("GetForegroundWindow")
+	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
+	procGetWindowThreadPID    = user32.NewProc("GetWindowThreadProcessId")
+	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
+	procOpenClipboard         = user32.NewProc("OpenClipboard")
+	procCloseClipboard        = user32.NewProc("CloseClipboard")
+	procEmptyClipboard        = user32.NewProc("EmptyClipboard")
+	procEnumClipboardFormats  = user32.NewProc("EnumClipboardFormats")
+	procGetClipboardData      = user32.NewProc("GetClipboardData")
+	procSetClipboardData      = user32.NewProc("SetClipboardData")
+	procGetClipboardSeqNumber = user32.NewProc("GetClipboardSequenceNumber")
+	procGlobalAlloc           = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock            = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock          = kernel32.NewProc("GlobalUnlock")
+	procGlobalFree            = kernel32.NewProc("GlobalFree")
+	procGlobalSize            = kernel32.NewProc("GlobalSize")
+	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
+	procGetCurrentThreadID    = kernel32.NewProc("GetCurrentThreadId")
+	procCoInitializeEx        = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize        = ole32.NewProc("CoUninitialize")
+	procCoCreateInstance      = ole32.NewProc("CoCreateInstance")
+	procCoTaskMemFree         = ole32.NewProc("CoTaskMemFree")
+	procOpenProcessToken      = advapi32.NewProc("OpenProcessToken")
+	procGetTokenInformation   = advapi32.NewProc("GetTokenInformation")
+
+	winCallbackOnce   sync.Once
+	winLLCallbackPtr  uintptr
+	winClipOwnerOnce  sync.Once
+	winClipOwnerHWND  uintptr
+	winHookMu         sync.Mutex
+	winActiveHook     HookFunc
+	winKeyDown        [256]bool
+	winHookHandle     atomic.Uintptr
+	clsidMMDeviceEnumerator = windows.GUID{Data1: 0xBCDE0395, Data2: 0xE52F, Data3: 0x467C, Data4: [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
+	iidIMMDeviceEnumerator  = windows.GUID{Data1: 0xA95664D2, Data2: 0x9614, Data3: 0x4F35, Data4: [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
+	iidIAudioEndpointVolume = windows.GUID{Data1: 0x5CDF2C82, Data2: 0x841E, Data3: 0x4546, Data4: [8]byte{0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}}
 )
 
 func initWinLLCallback() {
 	winCallbackOnce.Do(func() {
 		winLLCallbackPtr = windows.NewCallback(winLLKeyboardProc)
 	})
+}
+
+// ensureWinClipboardOwner creates a hidden message-only window so OpenClipboard(hwnd)
+// satisfies Win32's EmptyClipboard ownership contract instead of passing NULL.
+func ensureWinClipboardOwner() (uintptr, error) {
+	winClipOwnerOnce.Do(func() {
+		cls, _ := windows.UTF16PtrFromString("STATIC")
+		title, _ := windows.UTF16PtrFromString("VoiceKeyClipboardOwner")
+		hMod, _, _ := procGetModuleHandleW.Call(0)
+		hwnd, _, _ := procCreateWindowExW.Call(
+			0,
+			uintptr(unsafe.Pointer(cls)),
+			uintptr(unsafe.Pointer(title)),
+			0,
+			0, 0, 0, 0,
+			hwndMessage,
+			0,
+			hMod,
+			0,
+		)
+		winClipOwnerHWND = hwnd
+	})
+	if winClipOwnerHWND == 0 {
+		return 0, fmt.Errorf("platform/windows: failed creating message-only clipboard owner window")
+	}
+	return winClipOwnerHWND, nil
+}
+
+func isNonHGlobalClipboardFormat(cf uint32) bool {
+	switch cf {
+	case cfBitmap, cfMetafilePict, cfPalette, cfEnhMetafile, cfDspBitmap, cfDspMetafile, cfDspEnhMetafile:
+		return true
+	default:
+		// Private GDI/object handle ranges (CF_GDIOBJFIRST..CF_GDIOBJLAST).
+		return cf >= 0x0300 && cf <= 0x03FF
+	}
 }
 
 func winLLKeyboardProc(code int32, wParam, lParam uintptr) uintptr {
@@ -308,8 +367,12 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	saved, _ := winReadClipboardText()
-	if err := winWriteClipboardText(text); err != nil {
+	hwnd, err := ensureWinClipboardOwner()
+	if err != nil {
+		return err
+	}
+	saved, err := winSnapshotAndWriteClipboard(hwnd, text)
+	if err != nil {
 		return err
 	}
 	seq, _, _ := procGetClipboardSeqNumber.Call()
@@ -329,60 +392,128 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 		}
 		curSeq, _, _ := procGetClipboardSeqNumber.Call()
 		if curSeq == seq {
-			_ = winWriteClipboardText(saved)
+			_ = winRestoreClipboardSnapshot(hwnd, saved)
 		}
 	}()
 	return nil
 }
 
-func winReadClipboardText() (string, bool) {
-	r, _, _ := procOpenClipboard.Call(0)
-	if r == 0 {
-		return "", false
+func winOpenClipboardChecked(hwnd uintptr) error {
+	for attempt := 0; attempt < 5; attempt++ {
+		r, _, callErr := procOpenClipboard.Call(hwnd)
+		if r != 0 {
+			return nil
+		}
+		if attempt == 4 {
+			return fmt.Errorf("platform/windows: OpenClipboard failed: %w", callErr)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	defer procCloseClipboard.Call()
-	h, _, _ := procGetClipboardData.Call(cfUnicodeText)
-	if h == 0 {
-		return "", true
-	}
-	ptr, _, _ := procGlobalLock.Call(h)
-	if ptr == 0 {
-		return "", false
-	}
-	defer procGlobalUnlock.Call(h)
-	return windows.UTF16PtrToString((*uint16)(unsafe.Pointer(ptr))), true
+	return fmt.Errorf("platform/windows: OpenClipboard failed")
 }
 
-func winWriteClipboardText(text string) error {
-	r, _, _ := procOpenClipboard.Call(0)
-	if r == 0 {
-		return syscall.Errno(1)
+// winSnapshotAndWriteClipboard backs up all HGLOBAL clipboard formats in a single
+// owned clipboard transaction before calling EmptyClipboard + SetClipboardData.
+// If non-HGLOBAL GDI/metafile formats exist or a format cannot be losslessly read,
+// it aborts without calling EmptyClipboard so screenshots/rich content are never lost.
+func winSnapshotAndWriteClipboard(hwnd uintptr, text string) ([]winClipboardEntry, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := winOpenClipboardChecked(hwnd); err != nil {
+		return nil, err
 	}
 	defer procCloseClipboard.Call()
-	_, _, _ = procEmptyClipboard.Call()
-	if text == "" {
-		return nil
+
+	var saved []winClipboardEntry
+	var totalBytes uintptr
+	for fmtID := uint32(0); ; {
+		next, _, _ := procEnumClipboardFormats.Call(uintptr(fmtID))
+		if next == 0 {
+			break
+		}
+		fmtID = uint32(next)
+		if isNonHGlobalClipboardFormat(fmtID) {
+			return nil, ErrClipboardRichContentPreserved
+		}
+		hData, _, _ := procGetClipboardData.Call(uintptr(fmtID))
+		if hData == 0 {
+			return nil, ErrClipboardRichContentPreserved
+		}
+		sz, _, _ := procGlobalSize.Call(hData)
+		if sz == 0 || totalBytes+sz > maxClipboardSnapshotBytes {
+			return nil, ErrClipboardRichContentPreserved
+		}
+		ptr, _, _ := procGlobalLock.Call(hData)
+		if ptr == 0 {
+			return nil, ErrClipboardRichContentPreserved
+		}
+		buf := make([]byte, sz)
+		copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), sz))
+		_, _, _ = procGlobalUnlock.Call(hData)
+		totalBytes += sz
+		saved = append(saved, winClipboardEntry{format: fmtID, data: buf})
 	}
+
 	u16, err := windows.UTF16FromString(text)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bytesLen := uintptr(len(u16) * 2)
-	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, bytesLen)
+	hMem, _, allocErr := procGlobalAlloc.Call(gmemMoveable, bytesLen)
 	if hMem == 0 {
-		return syscall.ENOMEM
+		return nil, fmt.Errorf("platform/windows: GlobalAlloc failed: %w", allocErr)
 	}
-	ptr, _, _ := procGlobalLock.Call(hMem)
+	ptr, _, lockErr := procGlobalLock.Call(hMem)
 	if ptr == 0 {
 		_, _, _ = procGlobalFree.Call(hMem)
-		return syscall.ENOMEM
+		return nil, fmt.Errorf("platform/windows: GlobalLock failed: %w", lockErr)
 	}
 	copy(unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16)), u16)
 	_, _, _ = procGlobalUnlock.Call(hMem)
-	res, _, _ := procSetClipboardData.Call(cfUnicodeText, hMem)
+
+	if emp, _, empErr := procEmptyClipboard.Call(); emp == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
+		return nil, fmt.Errorf("platform/windows: EmptyClipboard failed: %w", empErr)
+	}
+	res, _, setErr := procSetClipboardData.Call(cfUnicodeText, hMem)
 	if res == 0 {
 		_, _, _ = procGlobalFree.Call(hMem)
-		return syscall.Errno(1)
+		return nil, fmt.Errorf("platform/windows: SetClipboardData failed: %w", setErr)
+	}
+	return saved, nil
+}
+
+func winRestoreClipboardSnapshot(hwnd uintptr, saved []winClipboardEntry) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := winOpenClipboardChecked(hwnd); err != nil {
+		return err
+	}
+	defer procCloseClipboard.Call()
+
+	if emp, _, empErr := procEmptyClipboard.Call(); emp == 0 {
+		return fmt.Errorf("platform/windows: EmptyClipboard restore failed: %w", empErr)
+	}
+	for _, entry := range saved {
+		if len(entry.data) == 0 {
+			continue
+		}
+		hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, uintptr(len(entry.data)))
+		if hMem == 0 {
+			continue
+		}
+		ptr, _, _ := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			_, _, _ = procGlobalFree.Call(hMem)
+			continue
+		}
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(entry.data)), entry.data)
+		_, _, _ = procGlobalUnlock.Call(hMem)
+		if res, _, _ := procSetClipboardData.Call(uintptr(entry.format), hMem); res == 0 {
+			_, _, _ = procGlobalFree.Call(hMem)
+		}
 	}
 	return nil
 }

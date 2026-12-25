@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -97,6 +98,106 @@ func (c *HotkeyConfig) SetHold(codes []uint32) {
 	c.Chord = &Chord{Mods: mods, Key: key, HasK: hasK}
 }
 
+// DefaultHotkeyConfig returns the platform's default Hold (Right Alt / Right Option)
+// and Tap (Right Command on macOS, Right Ctrl on Windows/Linux) configuration.
+func DefaultHotkeyConfig() HotkeyConfig {
+	return ResolveHotkeyConfig("rightAlt", nil, nil)
+}
+
+// ResolveHoldKeyCode resolves a logical holdKey ID (including legacy camelCase settings IDs
+// such as "rightAlt", "rightCtrl", "rightCmd", "leftAlt", "fn") to the active OS virtual keycode.
+func ResolveHoldKeyCode(holdID string) (uint32, bool) {
+	norm := strings.ToLower(strings.TrimSpace(holdID))
+	aliases := map[string]string{
+		"rightalt":    "ralt",
+		"rightoption": "ralt",
+		"ralt":        "ralt",
+		"rightctrl":   "rctrl",
+		"rctrl":       "rctrl",
+		"rightcmd":    "rcmd",
+		"rcmd":        "rcmd",
+		"rightwin":    "rwin",
+		"rwin":        "rwin",
+		"rightsuper":  "rsuper",
+		"rsuper":      "rsuper",
+		"leftalt":     "lalt",
+		"leftoption":  "lalt",
+		"lalt":        "lalt",
+		"fn":          "fn",
+		"globe":       "fn",
+		"f13":         "f13",
+	}
+	if mapped, ok := aliases[norm]; ok {
+		norm = mapped
+	}
+	keys := AvailableHoldKeys()
+	for _, k := range keys {
+		if strings.ToLower(k.ID) == norm {
+			return k.Code, true
+		}
+	}
+	// Fallback cross-platform meta alias (rcmd <-> rwin <-> rsuper).
+	if norm == "rcmd" || norm == "rwin" || norm == "rsuper" {
+		for _, k := range keys {
+			switch strings.ToLower(k.ID) {
+			case "rcmd", "rwin", "rsuper":
+				return k.Code, true
+			}
+		}
+	}
+	for _, k := range keys {
+		if strings.ToLower(k.ID) == "ralt" {
+			return k.Code, true
+		}
+	}
+	if len(keys) > 0 {
+		return keys[0].Code, true
+	}
+	return 0, false
+}
+
+func defaultTapShortcut() *Shortcut {
+	switch runtime.GOOS {
+	case "darwin":
+		if code, ok := ResolveHoldKeyCode("rcmd"); ok {
+			return &Shortcut{Code: code, Mods: 0, Name: "右 ⌘"}
+		}
+	default:
+		if code, ok := ResolveHoldKeyCode("rctrl"); ok {
+			return &Shortcut{Code: code, Mods: 0, Name: "右 Ctrl"}
+		}
+	}
+	return nil
+}
+
+// ResolveHotkeyConfig builds a platform-valid HotkeyConfig from persisted user settings,
+// normalizing cross-platform default keycodes (e.g. translating Windows 0xA3 Right Ctrl to X11 105 on Linux).
+func ResolveHotkeyConfig(holdID string, holdCombo *Combo, tap *Shortcut) HotkeyConfig {
+	var cfg HotkeyConfig
+	if strings.EqualFold(strings.TrimSpace(holdID), "custom") && holdCombo != nil && len(holdCombo.Codes) > 0 {
+		cfg.SetHold(holdCombo.Codes)
+	} else if code, ok := ResolveHoldKeyCode(holdID); ok {
+		cfg.SetHold([]uint32{code})
+	}
+
+	if tap != nil && tap.Code != 0 {
+		t := *tap
+		// If settings.json carries Windows default 0xA3 on Linux (where X11 Right Ctrl is 105),
+		// translate standalone modifier defaults that aren't valid modifiers on the current OS.
+		if t.Mods == 0 {
+			if _, _, ok := LookupModifier(t.Code); !ok && !IsFunctionKey(t.Code) {
+				if def := defaultTapShortcut(); def != nil {
+					t = *def
+				}
+			}
+		}
+		cfg.Tap = &t
+	} else {
+		cfg.Tap = defaultTapShortcut()
+	}
+	return cfg
+}
+
 // ValidHold reports whether codes form a legal hold-to-talk trigger:
 // pure modifier(s), single F-key, or non-Shift modifier + single key.
 func ValidHold(codes []uint32) bool {
@@ -166,11 +267,11 @@ type recKey struct {
 	name string
 }
 
-// NewHotkeyMachine constructs a HotkeyMachine.
-// If swallowMods is true (typically Windows), standalone hold/tap modifier presses are
-// swallowed and replayed via replayKey on <300ms tap or chord cancellation.
+// NewHotkeyMachine constructs a HotkeyMachine preloaded with DefaultHotkeyConfig()
+// so default rightAlt hold and rightCtrl/rightCmd tap triggers match immediately.
 func NewHotkeyMachine(swallowMods bool, replayKey func(code uint32, down bool), emit func(HotEvent)) *HotkeyMachine {
 	return &HotkeyMachine{
+		cfg:         DefaultHotkeyConfig(),
 		swallowMods: swallowMods,
 		replayKey:   replayKey,
 		emit:        emit,
@@ -181,10 +282,23 @@ func NewHotkeyMachine(swallowMods bool, replayKey func(code uint32, down bool), 
 	}
 }
 
-// SetConfig replaces the active hotkey configuration.
+// Config returns a copy of the active HotkeyConfig.
+func (m *HotkeyMachine) Config() HotkeyConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg
+}
+
+// SetConfig replaces the active hotkey configuration at runtime.
 func (m *HotkeyMachine) SetConfig(cfg HotkeyConfig) {
 	m.mu.Lock()
 	m.cfg = cfg
+	m.hasDown = false
+	m.active = false
+	m.chordOn = false
+	m.chordActive = false
+	m.heldSwallow = false
+	m.gen++
 	m.mu.Unlock()
 }
 

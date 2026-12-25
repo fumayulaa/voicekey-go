@@ -65,6 +65,8 @@ func ListMicrophones() ([]DeviceInfo, error) {
 }
 
 // Capture streams 320-sample (20 ms) 16 kHz mono PCM16 frames and normalized level readings.
+// Calling Start while already running atomically replaces the active frame sink and binds the
+// stream lifetime to the new ctx (enabling zero-drop prewarm -> live transitions).
 type Capture interface {
 	Start(ctx context.Context, onFrame func(pcm []int16, level float32)) error
 	Stop() error
@@ -251,9 +253,12 @@ type MyGoCapture struct {
 	DeviceID string
 	Backend  audiocapture.Backend // optional override for testing
 
-	mu      sync.Mutex
-	rec     *audiocapture.Recorder
-	running bool
+	mu          sync.Mutex
+	rec         *audiocapture.Recorder
+	running     bool
+	sink        func(pcm []int16, level float32)
+	watchGen    uint64
+	watchCancel context.CancelFunc
 }
 
 // NewMyGoCapture constructs a microphone Capture using mygo's audiocapture plugin.
@@ -262,13 +267,18 @@ func NewMyGoCapture(deviceID string) *MyGoCapture {
 }
 
 // Start opens and starts the microphone stream, emitting exact 320-sample frames.
+// If the stream is already running (e.g. from Prewarm), Start atomically replaces
+// the active frame sink and context watcher without reopening or dropping audio.
 func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level float32)) error {
 	c.mu.Lock()
 	if c.running {
+		c.sink = onFrame
+		c.armContextWatcherLocked(ctx)
 		c.mu.Unlock()
 		return nil
 	}
 
+	c.sink = onFrame
 	var sliceMu sync.Mutex
 	pending := make([]int16, 0, FrameSamples*2)
 	var scratch []int16
@@ -289,8 +299,12 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 				pending = pending[:remaining]
 				level, _ := ComputeLevelDBFS(frame)
 				sliceMu.Unlock()
-				if onFrame != nil {
-					onFrame(frame, level)
+
+				c.mu.Lock()
+				cb := c.sink
+				c.mu.Unlock()
+				if cb != nil {
+					cb(frame, level)
 				}
 				sliceMu.Lock()
 			}
@@ -298,25 +312,63 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 		},
 	})
 	if err != nil {
+		c.sink = nil
 		c.mu.Unlock()
 		return err
 	}
 	if err := rec.Start(); err != nil {
 		_ = rec.Close()
+		c.sink = nil
 		c.mu.Unlock()
 		return err
 	}
 	c.rec = rec
 	c.running = true
+	c.armContextWatcherLocked(ctx)
 	c.mu.Unlock()
-
-	if ctx != nil {
-		go func() {
-			<-ctx.Done()
-			_ = c.Stop()
-		}()
-	}
 	return nil
+}
+
+func (c *MyGoCapture) armContextWatcherLocked(ctx context.Context) {
+	if c.watchCancel != nil {
+		c.watchCancel()
+		c.watchCancel = nil
+	}
+	c.watchGen++
+	gen := c.watchGen
+	if ctx == nil {
+		return
+	}
+	wCtx, wCancel := context.WithCancel(context.Background())
+	c.watchCancel = wCancel
+	go func() {
+		select {
+		case <-wCtx.Done():
+			return
+		case <-ctx.Done():
+			c.stopIfGen(gen)
+		}
+	}()
+}
+
+func (c *MyGoCapture) stopIfGen(gen uint64) {
+	c.mu.Lock()
+	if !c.running || c.watchGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	rec := c.rec
+	c.rec = nil
+	c.running = false
+	c.sink = nil
+	if c.watchCancel != nil {
+		c.watchCancel()
+		c.watchCancel = nil
+	}
+	c.mu.Unlock()
+	if rec != nil {
+		_ = rec.Close()
+	}
 }
 
 // Stop stops and closes the underlying audiocapture recorder.
@@ -325,6 +377,12 @@ func (c *MyGoCapture) Stop() error {
 	rec := c.rec
 	c.rec = nil
 	c.running = false
+	c.sink = nil
+	c.watchGen++
+	if c.watchCancel != nil {
+		c.watchCancel()
+		c.watchCancel = nil
+	}
 	c.mu.Unlock()
 	if rec != nil {
 		return rec.Close()
@@ -345,7 +403,7 @@ func NewFakeCapture() *FakeCapture {
 	return &FakeCapture{}
 }
 
-// Start registers the frame callback.
+// Start registers or atomically replaces the frame callback.
 func (f *FakeCapture) Start(_ context.Context, onFrame func(pcm []int16, level float32)) error {
 	f.mu.Lock()
 	f.onFrame = onFrame

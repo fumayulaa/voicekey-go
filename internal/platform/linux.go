@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,7 +25,12 @@ const (
 	portalObjectPath     = "/org/freedesktop/portal/desktop"
 	portalRegistryIface  = "org.freedesktop.host.portal.Registry"
 	portalShortcutsIface = "org.freedesktop.portal.GlobalShortcuts"
+	portalRequestIface   = "org.freedesktop.portal.Request"
+	portalSessionIface   = "org.freedesktop.portal.Session"
 	portalAppID          = "do.j3.voicekey"
+
+	portalShortcutHoldID = "voicekey-hold"
+	portalShortcutTapID  = "voicekey-tap"
 
 	// XI2 wire protocol constants (XInputExtension opcode 46 = XISelectEvents).
 	xiSelectEventsReq  = 46
@@ -49,6 +55,12 @@ const (
 	x11KeyLMeta   uint32 = 133
 	x11KeyRMeta   uint32 = 134
 )
+
+// PortalShortcutSpec matches xdg-desktop-portal GlobalShortcuts.BindShortcuts `a(sa{sv})` element.
+type PortalShortcutSpec struct {
+	ID      string
+	Options map[string]dbus.Variant
+}
 
 type linuxBackend struct {
 	isWayland bool
@@ -102,7 +114,6 @@ func (b *linuxBackend) startX11Listener(ctx context.Context, fn HookFunc) error 
 	xgb.Put16(req[2:], 5) // length in 4-byte units
 	xgb.Put32(req[4:], uint32(root))
 	xgb.Put16(req[8:], 1) // num_masks
-	// req[10:12] pad
 	xgb.Put16(req[12:], xiDeviceAllMaster)
 	xgb.Put16(req[14:], 1) // mask_len in 4-byte units
 	xgb.Put32(req[16:], mask)
@@ -111,6 +122,11 @@ func (b *linuxBackend) startX11Listener(ctx context.Context, fn HookFunc) error 
 
 	go func() {
 		<-ctx.Done()
+		b.mu.Lock()
+		if b.xconn == conn {
+			b.xconn = nil
+		}
+		b.mu.Unlock()
 		conn.Close()
 	}()
 
@@ -122,7 +138,6 @@ func (b *linuxBackend) startX11Listener(ctx context.Context, fn HookFunc) error 
 			if err != nil || ev == nil {
 				return
 			}
-			// Parse GenericEvent packets directly for XI_RawKeyPress / XI_RawKeyRelease.
 			raw := ev.Bytes()
 			if len(raw) < 16 || raw[0]&0x7F != x11GenericEvent || raw[1] != xiOpcode {
 				continue
@@ -151,6 +166,159 @@ func (b *linuxBackend) startX11Listener(ctx context.Context, fn HookFunc) error 
 	return nil
 }
 
+// portalExpectedRequestPath predicts the XDG Desktop Portal Request object path
+// (/org/freedesktop/portal/desktop/request/<sender>/<token>) so signal match rules
+// can be installed BEFORE issuing the method call (avoiding race with fast replies).
+func portalExpectedRequestPath(senderName, token string) dbus.ObjectPath {
+	sanitized := strings.TrimPrefix(senderName, ":")
+	sanitized = strings.ReplaceAll(sanitized, ".", "_")
+	return dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", sanitized, token))
+}
+
+func parsePortalSessionHandle(results map[string]dbus.Variant) (dbus.ObjectPath, error) {
+	v, ok := results["session_handle"]
+	if !ok {
+		return "", errors.New("platform/linux: portal CreateSession response missing session_handle")
+	}
+	switch val := v.Value().(type) {
+	case dbus.ObjectPath:
+		if val == "" || !val.IsValid() {
+			return "", errors.New("platform/linux: invalid empty portal session_handle")
+		}
+		return val, nil
+	case string:
+		p := dbus.ObjectPath(val)
+		if p == "" || !p.IsValid() {
+			return "", errors.New("platform/linux: invalid string portal session_handle")
+		}
+		return p, nil
+	default:
+		return "", fmt.Errorf("platform/linux: unexpected session_handle type %T", v.Value())
+	}
+}
+
+func parsePortalBoundShortcuts(results map[string]dbus.Variant) ([]string, error) {
+	v, ok := results["shortcuts"]
+	if !ok {
+		return nil, errors.New("platform/linux: portal BindShortcuts response missing shortcuts list")
+	}
+	// godbus decodes a(sa{sv}) into [][]any or []PortalShortcutSpec depending on introspection;
+	// handle both representations cleanly.
+	var ids []string
+	switch list := v.Value().(type) {
+	case []PortalShortcutSpec:
+		for _, item := range list {
+			if item.ID != "" {
+				ids = append(ids, item.ID)
+			}
+		}
+	case [][]any:
+		for _, tuple := range list {
+			if len(tuple) > 0 {
+				if id, ok := tuple[0].(string); ok && id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+	default:
+		return nil, fmt.Errorf("platform/linux: unexpected shortcuts payload type %T", v.Value())
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("platform/linux: portal BindShortcuts bound zero shortcuts")
+	}
+	return ids, nil
+}
+
+func callPortalRequest(
+	ctx context.Context,
+	conn *dbus.Conn,
+	token string,
+	timeout time.Duration,
+	invoke func() (dbus.ObjectPath, error),
+) (map[string]dbus.Variant, error) {
+	names := conn.Names()
+	if len(names) == 0 {
+		return nil, errors.New("platform/linux: dbus connection has no unique sender name")
+	}
+	expectedPath := portalExpectedRequestPath(names[0], token)
+
+	if err := conn.AddMatchSignal(
+		dbus.WithMatchInterface(portalRequestIface),
+		dbus.WithMatchMember("Response"),
+	); err != nil {
+		return nil, fmt.Errorf("platform/linux: add Request.Response match: %w", err)
+	}
+	defer func() {
+		_ = conn.RemoveMatchSignal(
+			dbus.WithMatchInterface(portalRequestIface),
+			dbus.WithMatchMember("Response"),
+		)
+	}()
+
+	sigCh := make(chan *dbus.Signal, 16)
+	conn.Signal(sigCh)
+	defer conn.RemoveSignal(sigCh)
+
+	actualPath, err := invoke()
+	if err != nil {
+		return nil, err
+	}
+	if actualPath != "" {
+		expectedPath = actualPath
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for {
+		select {
+		case <-reqCtx.Done():
+			return nil, fmt.Errorf("platform/linux: portal request %s timed out: %w", expectedPath, reqCtx.Err())
+		case sig, ok := <-sigCh:
+			if !ok || sig == nil {
+				return nil, errors.New("platform/linux: dbus signal channel closed")
+			}
+			if sig.Name != portalRequestIface+".Response" || sig.Path != expectedPath {
+				continue
+			}
+			if len(sig.Body) < 2 {
+				return nil, errors.New("platform/linux: malformed portal Request.Response body")
+			}
+			code, ok := sig.Body[0].(uint32)
+			if !ok {
+				return nil, fmt.Errorf("platform/linux: unexpected portal response code type %T", sig.Body[0])
+			}
+			if code != 0 {
+				return nil, fmt.Errorf("platform/linux: portal request rejected or cancelled (code=%d)", code)
+			}
+			results, ok := sig.Body[1].(map[string]dbus.Variant)
+			if !ok {
+				return nil, fmt.Errorf("platform/linux: unexpected portal results type %T", sig.Body[1])
+			}
+			return results, nil
+		}
+	}
+}
+
+func defaultWaylandShortcutsSpec() []PortalShortcutSpec {
+	return []PortalShortcutSpec{
+		{
+			ID: portalShortcutHoldID,
+			Options: map[string]dbus.Variant{
+				"description":       dbus.MakeVariant("VoiceKey 按住说话 (Hold to Talk)"),
+				"preferred_trigger": dbus.MakeVariant("ALT+ grave"),
+			},
+		},
+		{
+			ID: portalShortcutTapID,
+			Options: map[string]dbus.Variant{
+				"description":       dbus.MakeVariant("VoiceKey 点按开关听写 (Toggle Dictation)"),
+				"preferred_trigger": dbus.MakeVariant("CTRL+SHIFT+space"),
+			},
+		},
+	}
+}
+
 func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) error {
 	conn, err := dbus.SessionBus()
 	if err != nil {
@@ -158,23 +326,63 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 	}
 	obj := conn.Object(portalBusName, dbus.ObjectPath(portalObjectPath))
 
-	// Register app ID per xdg-desktop-portal Registry protocol.
-	_ = obj.CallWithContext(ctx, portalRegistryIface+".Register", 0, portalAppID, map[string]dbus.Variant{})
+	// Register app ID per xdg-desktop-portal Registry protocol (best-effort on older portals).
+	_ = obj.CallWithContext(ctx, portalRegistryIface+".Register", 0, portalAppID, map[string]dbus.Variant{}).Err
 
-	token := fmt.Sprintf("vk_%d", time.Now().UnixNano())
-	createOpts := map[string]dbus.Variant{
-		"handle_token":         dbus.MakeVariant(token),
-		"session_handle_token": dbus.MakeVariant("voicekey_session"),
+	// Step 1: CreateSession and await Request.Response containing session_handle.
+	createTok := fmt.Sprintf("vk_create_%d", time.Now().UnixNano())
+	createResults, err := callPortalRequest(ctx, conn, createTok, 10*time.Second, func() (dbus.ObjectPath, error) {
+		createOpts := map[string]dbus.Variant{
+			"handle_token":         dbus.MakeVariant(createTok),
+			"session_handle_token": dbus.MakeVariant(fmt.Sprintf("vk_sess_%d", time.Now().UnixNano())),
+		}
+		var reqPath dbus.ObjectPath
+		if err := obj.CallWithContext(ctx, portalShortcutsIface+".CreateSession", 0, createOpts).Store(&reqPath); err != nil {
+			return "", fmt.Errorf("platform/linux: GlobalShortcuts.CreateSession: %w", err)
+		}
+		return reqPath, nil
+	})
+	if err != nil {
+		return err
 	}
-	var reqPath dbus.ObjectPath
-	if err := obj.CallWithContext(ctx, portalShortcutsIface+".CreateSession", 0, createOpts).Store(&reqPath); err != nil {
-		return fmt.Errorf("platform/linux: GlobalShortcuts.CreateSession: %w", err)
+	sessionHandle, err := parsePortalSessionHandle(createResults)
+	if err != nil {
+		return err
 	}
 
+	// Step 2: BindShortcuts on sessionHandle and verify non-empty bound shortcut IDs.
+	bindTok := fmt.Sprintf("vk_bind_%d", time.Now().UnixNano())
+	shortcutsSpec := defaultWaylandShortcutsSpec()
+	bindResults, err := callPortalRequest(ctx, conn, bindTok, 30*time.Second, func() (dbus.ObjectPath, error) {
+		bindOpts := map[string]dbus.Variant{
+			"handle_token": dbus.MakeVariant(bindTok),
+		}
+		var reqPath dbus.ObjectPath
+		if err := obj.CallWithContext(ctx, portalShortcutsIface+".BindShortcuts", 0, sessionHandle, shortcutsSpec, "", bindOpts).Store(&reqPath); err != nil {
+			return "", fmt.Errorf("platform/linux: GlobalShortcuts.BindShortcuts: %w", err)
+		}
+		return reqPath, nil
+	})
+	if err != nil {
+		_ = conn.Object(portalBusName, sessionHandle).Call(portalSessionIface+".Close", 0).Err
+		return err
+	}
+	boundIDs, err := parsePortalBoundShortcuts(bindResults)
+	if err != nil {
+		_ = conn.Object(portalBusName, sessionHandle).Call(portalSessionIface+".Close", 0).Err
+		return err
+	}
+	allowedIDs := make(map[string]bool, len(boundIDs))
+	for _, id := range boundIDs {
+		allowedIDs[id] = true
+	}
+
+	// Step 3: Listen for Activated/Deactivated signals scoped to our sessionHandle.
 	if err := conn.AddMatchSignal(
 		dbus.WithMatchInterface(portalShortcutsIface),
 		dbus.WithMatchObjectPath(portalObjectPath),
 	); err != nil {
+		_ = conn.Object(portalBusName, sessionHandle).Call(portalSessionIface+".Close", 0).Err
 		return fmt.Errorf("platform/linux: dbus match signal: %w", err)
 	}
 
@@ -182,7 +390,10 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 	conn.Signal(sigCh)
 
 	go func() {
-		defer conn.RemoveSignal(sigCh)
+		defer func() {
+			conn.RemoveSignal(sigCh)
+			_ = conn.Object(portalBusName, sessionHandle).Call(portalSessionIface+".Close", 0).Err
+		}()
 		for {
 			select {
 			case <-ctx.Done():
@@ -191,11 +402,25 @@ func (b *linuxBackend) startWaylandShortcuts(ctx context.Context, fn HookFunc) e
 				if !ok || sig == nil {
 					return
 				}
+				if len(sig.Body) < 2 {
+					continue
+				}
+				sigSess, ok1 := sig.Body[0].(dbus.ObjectPath)
+				shortcutID, ok2 := sig.Body[1].(string)
+				if !ok1 || !ok2 || sigSess != sessionHandle || !allowedIDs[shortcutID] {
+					continue
+				}
+				code := x11KeyRAlt
+				mod := ModAlt
+				if shortcutID == portalShortcutTapID {
+					code = x11KeyRCtrl
+					mod = ModCtrl
+				}
 				switch sig.Name {
 				case portalShortcutsIface + ".Activated":
-					fn(KeyEvent{Kind: KeyModifierDown, Code: x11KeyRAlt, Mods: ModAlt})
+					fn(KeyEvent{Kind: KeyModifierDown, Code: code, Mods: mod})
 				case portalShortcutsIface + ".Deactivated":
-					fn(KeyEvent{Kind: KeyModifierUp, Code: x11KeyRAlt, Mods: 0})
+					fn(KeyEvent{Kind: KeyModifierUp, Code: code, Mods: 0})
 				}
 			}
 		}
@@ -252,7 +477,6 @@ func (b *linuxBackend) TypeText(text string) error {
 		return nil
 	}
 	if b.isWayland {
-		// Wayland injection fallback chain: wtype -> ydotool+wl-copy -> wl-copy.
 		if _, err := exec.LookPath("wtype"); err == nil {
 			return exec.Command("wtype", "--", text).Run()
 		}
@@ -278,6 +502,10 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	}
 	if b.isWayland {
 		if _, err := exec.LookPath("wl-copy"); err == nil {
+			// Guard non-text clipboard MIME types (images, rich formats) from destructive wipe.
+			if typesOut, err := readCmdStdout("wl-paste", "--list-types"); err == nil && hasNonTextMIME(typesOut) {
+				return ErrClipboardRichContentPreserved
+			}
 			prev, _ := readCmdStdout("wl-paste")
 			if err := writeCmdStdin("wl-copy", text); err != nil {
 				return err
@@ -300,7 +528,7 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 			}()
 			return nil
 		}
-		return nil
+		return errors.New("platform/linux: wl-copy not found on Wayland")
 	}
 
 	copyBin := ""
@@ -308,6 +536,9 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	pasteBin := ""
 	pasteArgs := []string{}
 	if _, err := exec.LookPath("xclip"); err == nil {
+		if targetsOut, err := readCmdStdout("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"); err == nil && hasNonTextMIME(targetsOut) {
+			return ErrClipboardRichContentPreserved
+		}
 		copyBin, copyArgs = "xclip", []string{"-selection", "clipboard"}
 		pasteBin, pasteArgs = "xclip", []string{"-selection", "clipboard", "-o"}
 	} else if _, err := exec.LookPath("xsel"); err == nil {
@@ -338,6 +569,19 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 	return nil
 }
 
+func hasNonTextMIME(list string) bool {
+	for _, line := range strings.Split(list, "\n") {
+		m := strings.ToLower(strings.TrimSpace(line))
+		if m == "" {
+			continue
+		}
+		if strings.HasPrefix(m, "image/") || m == "text/html" || m == "text/rtf" || m == "application/rtf" {
+			return true
+		}
+	}
+	return false
+}
+
 func writeCmdStdin(name, content string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Stdin = strings.NewReader(content)
@@ -352,10 +596,52 @@ func readCmdStdout(name string, args ...string) (string, error) {
 func (b *linuxBackend) IsAccessibilityGranted() bool { return true }
 func (b *linuxBackend) RequestAccessibility() bool   { return true }
 func (b *linuxBackend) IsSecureInputActive() bool    { return false }
-func (b *linuxBackend) FrontApplication() FrontApp   { return FrontApp{} }
-func (b *linuxBackend) RestoreFrontApp(FrontApp) error {
+
+func (b *linuxBackend) FrontApplication() FrontApp {
+	if b.isWayland {
+		return FrontApp{}
+	}
+	b.mu.Lock()
+	conn := b.xconn
+	b.mu.Unlock()
+	if conn != nil {
+		if win := x11ActiveWindow(conn); win != 0 {
+			return FrontApp{Handle: uintptr(win)}
+		}
+	}
+	if os.Getenv("DISPLAY") != "" {
+		if tmpConn, err := xgb.NewConn(); err == nil {
+			defer tmpConn.Close()
+			if win := x11ActiveWindow(tmpConn); win != 0 {
+				return FrontApp{Handle: uintptr(win)}
+			}
+		}
+	}
+	return FrontApp{}
+}
+
+func x11ActiveWindow(conn *xgb.Conn) uint32 {
+	atomRep, err := xproto.InternAtom(conn, true, uint16(len("_NET_ACTIVE_WINDOW")), "_NET_ACTIVE_WINDOW").Reply()
+	if err != nil || atomRep == nil || atomRep.Atom == xproto.AtomNone {
+		return 0
+	}
+	root := xproto.Setup(conn).DefaultScreen(conn).Root
+	prop, err := xproto.GetProperty(conn, false, root, atomRep.Atom, xproto.AtomWindow, 0, 1).Reply()
+	if err != nil || prop == nil || len(prop.Value) < 4 {
+		return 0
+	}
+	return xgb.Get32(prop.Value[:4])
+}
+
+func (b *linuxBackend) RestoreFrontApp(app FrontApp) error {
+	if !b.isWayland && app.Handle != 0 {
+		if _, err := exec.LookPath("xdotool"); err == nil {
+			_ = exec.Command("xdotool", "windowactivate", strconv.FormatUint(uint64(app.Handle), 10)).Run()
+		}
+	}
 	return nil
 }
+
 func (b *linuxBackend) Caret() (CaretRect, bool) { return CaretRect{}, false }
 func (b *linuxBackend) Volume() VolumeBackend    { return b.vol }
 

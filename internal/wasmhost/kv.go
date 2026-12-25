@@ -6,18 +6,68 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
 const (
-	MaxKVValueBytes = 64 * 1024        // 64 KiB per value
-	MaxKVTotalBytes = 1024 * 1024      // 1 MiB total per plugin
+	MaxKVValueBytes = 64 * 1024   // 64 KiB per value
+	MaxKVTotalBytes = 1024 * 1024 // 1 MiB total per plugin
 )
 
 var (
 	ErrKVValueTooLarge = errors.New("kv value exceeds 64 KiB limit")
 	ErrKVTotalTooLarge = errors.New("kv store exceeds 1 MiB per-plugin limit")
+	ErrInvalidPluginID = errors.New("wasmhost: invalid plugin id")
 )
+
+// ValidatePluginID enforces that a plugin identifier is a safe single-component slug
+// ([a-zA-Z0-9][a-zA-Z0-9._-]{0,63}, with no path separators, traversal segments, or NUL bytes).
+func ValidatePluginID(id string) error {
+	if len(id) == 0 || len(id) > 64 {
+		return fmt.Errorf("%w: %q (length must be 1..64)", ErrInvalidPluginID, id)
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return fmt.Errorf("%w: %q", ErrInvalidPluginID, id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return fmt.Errorf("%w: %q (must start with alphanumeric)", ErrInvalidPluginID, id)
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+			return fmt.Errorf("%w: %q (disallowed character %q)", ErrInvalidPluginID, id, c)
+		}
+	}
+	return nil
+}
+
+// ContainedJoin joins elems onto rootDir and verifies the resolved path stays strictly beneath rootDir.
+func ContainedJoin(rootDir string, elems ...string) (string, error) {
+	if rootDir == "" {
+		return "", errors.New("wasmhost: empty root directory")
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, 1+len(elems))
+	parts = append(parts, absRoot)
+	parts = append(parts, elems...)
+	target := filepath.Clean(filepath.Join(parts...))
+	rel, err := filepath.Rel(absRoot, target)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: path %q escapes root %q", ErrInvalidPluginID, target, absRoot)
+	}
+	return target, nil
+}
 
 // KVStore provides atomic per-plugin key-value persistence at <dataDir>/plugins/<id>/kv.json (0600).
 type KVStore struct {
@@ -26,12 +76,19 @@ type KVStore struct {
 	data map[string]string
 }
 
-// NewKVStore loads or initializes a KV store for pluginID.
+// NewKVStore loads or initializes a KV store for pluginID, strictly contained under <dataDir>/plugins/<id>/.
 func NewKVStore(dataDir, pluginID string) (*KVStore, error) {
 	if dataDir == "" || pluginID == "" {
 		return nil, errors.New("dataDir and pluginID are required")
 	}
-	path := filepath.Join(dataDir, "plugins", pluginID, "kv.json")
+	if err := ValidatePluginID(pluginID); err != nil {
+		return nil, err
+	}
+	pluginsRoot := filepath.Join(dataDir, "plugins")
+	path, err := ContainedJoin(pluginsRoot, pluginID, "kv.json")
+	if err != nil {
+		return nil, err
+	}
 	s := &KVStore{
 		path: path,
 		data: make(map[string]string),

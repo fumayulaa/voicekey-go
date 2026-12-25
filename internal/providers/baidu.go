@@ -20,13 +20,14 @@ import (
 )
 
 const (
-	baiduBaseURL   = "https://vse.baidu.com/v2"
-	baiduVer       = "4.8.3.285"
-	baiduPID       = 597
-	baiduKey       = "com.baidu.input_nlu"
-	baiduApp       = "com.baidu.input"
-	baiduPackSize  = 8
-	baiduCacheFile = "baidu.json"
+	baiduBaseURL       = "https://vse.baidu.com/v2"
+	baiduVer           = "4.8.3.285"
+	baiduPID           = 597
+	baiduKey           = "com.baidu.input_nlu"
+	baiduApp           = "com.baidu.input"
+	baiduPackSize      = 8
+	baiduCBRFrameBytes = 80
+	baiduCacheFile     = "baidu.json"
 )
 
 func baiduPacket(typ byte, payload []byte) []byte {
@@ -129,16 +130,20 @@ func baiduHTTPClient() *http.Client {
 
 // BaiduProvider implements Baidu IME dual HTTP/1.1 chunked /v2/down + /v2/up ASR.
 type BaiduProvider struct {
-	DataDir    string
-	BaseURL    string
-	HTTPClient *http.Client
+	DataDir     string
+	BaseURL     string
+	HTTPClient  *http.Client
+	UpTimeout   time.Duration
+	DownTimeout time.Duration
 }
 
 func NewBaiduProvider(dataDir string) *BaiduProvider {
 	return &BaiduProvider{
-		DataDir:    dataDir,
-		BaseURL:    baiduBaseURL,
-		HTTPClient: baiduHTTPClient(),
+		DataDir:     dataDir,
+		BaseURL:     baiduBaseURL,
+		HTTPClient:  baiduHTTPClient(),
+		UpTimeout:   12 * time.Second,
+		DownTimeout: 8 * time.Second,
 	}
 }
 
@@ -146,7 +151,7 @@ func (p *BaiduProvider) Manifest() vktypes.PluginManifest {
 	return vktypes.PluginManifest{
 		ID:      "baidu",
 		Name:    "百度输入法",
-		Version: "1.0.0",
+		Version: "1.0.1",
 		API:     "v1",
 		Kind:    "cloud",
 		Builtin: true,
@@ -171,9 +176,9 @@ func (p *BaiduProvider) Init(cfg map[string]any, _ string) error {
 	return nil
 }
 
-func (p *BaiduProvider) Prewarm(_ context.Context) error          { return nil }
+func (p *BaiduProvider) Prewarm(_ context.Context) error              { return nil }
 func (p *BaiduProvider) VerifyAuth(_ context.Context, _ string) error { return nil }
-func (p *BaiduProvider) Close() error                             { return nil }
+func (p *BaiduProvider) Close() error                                 { return nil }
 
 func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEvent func(vktypes.TranscriptEvent)) (vktypes.Session, error) {
 	sn := randUUID()
@@ -219,11 +224,18 @@ func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEv
 	go func() {
 		resp, err := hc.Do(upReq)
 		if err != nil {
+			_ = pr.CloseWithError(err)
 			s.upDone <- err
 			return
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			uerr := fmt.Errorf("baidu up HTTP %d", resp.StatusCode)
+			_ = pr.CloseWithError(uerr)
+			s.upDone <- uerr
+			return
+		}
 		s.upDone <- nil
 	}()
 
@@ -234,7 +246,7 @@ func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEv
 			return
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode != http.StatusOK {
 			s.downDone <- fmt.Errorf("baidu down HTTP %d", resp.StatusCode)
 			return
 		}
@@ -261,7 +273,14 @@ func (p *BaiduProvider) StartSession(ctx context.Context, sessionID string, onEv
 			}
 			if rerr != nil {
 				if rerr == io.EOF {
-					s.downDone <- nil
+					s.mu.Lock()
+					ok := s.terminalOK || s.errMsg != ""
+					s.mu.Unlock()
+					if !ok {
+						s.downDone <- errors.New("baidu down stream EOF before terminal frame")
+					} else {
+						s.downDone <- nil
+					}
 				} else {
 					s.downDone <- rerr
 				}
@@ -284,17 +303,18 @@ type baiduSession struct {
 	onEvent   func(vktypes.TranscriptEvent)
 	start     time.Time
 
-	mu       sync.Mutex
-	pw       *io.PipeWriter
-	batch    []byte
-	count    int
-	first    bool
-	text     string
-	errMsg   string
-	done     bool
-	closed   bool
-	upDone   chan error
-	downDone chan error
+	mu         sync.Mutex
+	pw         *io.PipeWriter
+	batch      []byte
+	count      int
+	first      bool
+	text       string
+	errMsg     string
+	done       bool
+	terminalOK bool
+	closed     bool
+	upDone     chan error
+	downDone   chan error
 }
 
 func (s *baiduSession) onFrame(typ byte, body []byte) bool {
@@ -302,6 +322,7 @@ func (s *baiduSession) onFrame(typ byte, body []byte) bool {
 		if typ == 243 {
 			s.mu.Lock()
 			s.done = true
+			s.terminalOK = s.errMsg == ""
 			s.mu.Unlock()
 			return true
 		}
@@ -324,16 +345,17 @@ func (s *baiduSession) onFrame(typ byte, body []byte) bool {
 		s.text = v.Result.Word[0]
 		emitText = s.text
 	}
-	if v.ErrNo != 0 && s.text == "" {
+	if v.ErrNo != 0 {
 		if v.ErrMsg != "" {
 			s.errMsg = v.ErrMsg
 		} else {
-			s.errMsg = "识别失败"
+			s.errMsg = fmt.Sprintf("err_no=%d", v.ErrNo)
 		}
 		s.done = true
-	}
-	if v.ResultType == "TS_RESULT_TYPE_ONEBSET" {
+		s.terminalOK = false
+	} else if v.ResultType == "TS_RESULT_TYPE_ONEBSET" {
 		s.done = true
+		s.terminalOK = true
 	}
 	done := s.done
 	s.mu.Unlock()
@@ -344,6 +366,10 @@ func (s *baiduSession) onFrame(typ byte, body []byte) bool {
 }
 
 func (s *baiduSession) PushFrame(_ context.Context, frame vktypes.EncodedFrame) error {
+	if len(frame.RawBytes) != baiduCBRFrameBytes || frame.FinalRange == 0 {
+		return fmt.Errorf("baidu invalid CBR Opus frame: len=%d final_range=%d (want len=%d and non-zero final_range)",
+			len(frame.RawBytes), frame.FinalRange, baiduCBRFrameBytes)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -388,25 +414,55 @@ func (s *baiduSession) Finish(ctx context.Context) error {
 	_ = s.pw.Close()
 	s.mu.Unlock()
 
-	select {
-	case <-s.upDone:
-	case <-time.After(12 * time.Second):
-	case <-ctx.Done():
+	upTimeout := s.p.UpTimeout
+	if upTimeout <= 0 {
+		upTimeout = 12 * time.Second
 	}
+	downTimeout := s.p.DownTimeout
+	if downTimeout <= 0 {
+		downTimeout = 8 * time.Second
+	}
+
+	var upErr, downErr error
 	select {
-	case <-s.downDone:
-	case <-time.After(8 * time.Second):
+	case upErr = <-s.upDone:
+	case <-time.After(upTimeout):
+		upErr = errors.New("baidu upstream timeout")
 	case <-ctx.Done():
+		upErr = ctx.Err()
+	}
+
+	select {
+	case downErr = <-s.downDone:
+	case <-time.After(downTimeout):
+		downErr = errors.New("baidu downstream timeout")
+	case <-ctx.Done():
+		if downErr == nil {
+			downErr = ctx.Err()
+		}
 	}
 
 	s.mu.Lock()
 	text := s.text
 	errMsg := s.errMsg
+	terminalOK := s.terminalOK
 	s.mu.Unlock()
-	if errMsg != "" && text == "" {
-		err := errors.New("baidu " + errMsg)
-		emitEvent(s.onEvent, "baidu", s.sessionID, vktypes.EventError, "", err.Error(), 0, true, s.start)
-		return err
+
+	var finalErr error
+	switch {
+	case errMsg != "":
+		finalErr = errors.New("baidu " + errMsg)
+	case downErr != nil:
+		finalErr = downErr
+	case upErr != nil:
+		finalErr = upErr
+	case !terminalOK:
+		finalErr = errors.New("baidu stream finished without verified terminal state")
+	}
+
+	if finalErr != nil {
+		emitEvent(s.onEvent, "baidu", s.sessionID, vktypes.EventError, "", finalErr.Error(), 0, true, s.start)
+		return finalErr
 	}
 	emitEvent(s.onEvent, "baidu", s.sessionID, vktypes.EventFinal, text, "", 0, false, s.start)
 	return nil

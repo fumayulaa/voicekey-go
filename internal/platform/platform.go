@@ -5,6 +5,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -14,6 +15,10 @@ import (
 // MagicUserData tags synthetic keyboard events injected by voicekey-go so our
 // global keyboard hooks ignore our own output (matches Rust MAGIC = 0x564B_4559, "VKEY").
 const MagicUserData = 0x564B4559
+
+// ErrClipboardRichContentPreserved indicates that PasteText refused to overwrite
+// non-restorable rich/image clipboard data so the caller can fall back to TypeText.
+var ErrClipboardRichContentPreserved = errors.New("platform: clipboard contains non-restorable rich content")
 
 // Modifier bitmask flags shared across all platforms.
 const (
@@ -84,12 +89,37 @@ type HoldKey struct {
 	Name string
 }
 
-// FrontApp identifies the foreground application at the start of a dictation session.
+// FrontApp identifies the foreground application/window at the start of a dictation session.
 type FrontApp struct {
 	Name     string
 	BundleID string
 	PID      int
-	Handle   uintptr // HWND on Windows, 0 elsewhere
+	Handle   uintptr // HWND on Windows, X11 Window ID on X11, 0 elsewhere
+}
+
+// Valid reports whether FrontApp carries a verifiable window or process identity.
+func (a FrontApp) Valid() bool {
+	return a.Handle != 0 || a.PID != 0 || a.BundleID != ""
+}
+
+// SameTarget reports whether other still refers to the same foreground window/application.
+func (a FrontApp) SameTarget(other FrontApp) bool {
+	if !a.Valid() || !other.Valid() {
+		return false
+	}
+	if a.Handle != 0 || other.Handle != 0 {
+		return a.Handle != 0 && a.Handle == other.Handle
+	}
+	if a.PID != 0 || other.PID != 0 {
+		if a.PID == 0 || a.PID != other.PID {
+			return false
+		}
+		if a.BundleID != "" && other.BundleID != "" && a.BundleID != other.BundleID {
+			return false
+		}
+		return true
+	}
+	return a.BundleID != "" && a.BundleID == other.BundleID
 }
 
 // CaretRect describes the screen coordinates of the focused text caret.
@@ -113,7 +143,6 @@ const (
 // Backend is the unified zero-CGO platform capability interface.
 type Backend interface {
 	// StartHotkeyListener installs the global keyboard hook and calls fn on each event.
-	// It returns a stop function or an error if the listener cannot be initialized.
 	StartHotkeyListener(ctx context.Context, fn HookFunc) error
 	// InjectKey injects a single raw virtual key press/release tagged with MagicUserData.
 	InjectKey(code uint32, down bool) error
@@ -130,7 +159,7 @@ type Backend interface {
 	RequestAccessibility() bool
 	// IsSecureInputActive reports whether a password/secure field blocks event taps.
 	IsSecureInputActive() bool
-	// FrontApplication returns the currently focused application if available.
+	// FrontApplication returns the currently focused application/window if available.
 	FrontApplication() FrontApp
 	// RestoreFrontApp restores focus to a previously captured FrontApp.
 	RestoreFrontApp(app FrontApp) error
@@ -145,9 +174,21 @@ func DefaultBackend() Backend {
 	return newPlatformBackend()
 }
 
-// NewTyper constructs a streaming diff Typer backed by b.
+// NewTyper constructs a streaming diff Typer bound to b's current foreground application.
 func NewTyper(b Backend) *Typer {
-	return &Typer{backend: b}
+	var target FrontApp
+	if b != nil {
+		target = b.FrontApplication()
+	}
+	return NewTyperForTarget(b, target)
+}
+
+// NewTyperForTarget constructs a streaming diff Typer bound to an explicit target FrontApp.
+func NewTyperForTarget(b Backend, target FrontApp) *Typer {
+	return &Typer{
+		backend:   b,
+		targetApp: target,
+	}
 }
 
 // InjectDiff computes the common-prefix diff between prev and next and applies

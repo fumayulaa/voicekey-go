@@ -35,7 +35,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.0"
+const AppVersion = "1.0.1"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -78,17 +78,17 @@ func main() {
 }
 
 type doctorReport struct {
-	Version              string   `json:"version"`
-	GoVersion            string   `json:"go_version"`
-	OS                   string   `json:"os"`
-	Arch                 string   `json:"arch"`
-	DataDir              string   `json:"data_dir"`
-	BuiltinProviders     []string `json:"builtin_providers"`
-	InstalledWASMPlugins []string `json:"installed_wasm_plugins"`
-	OpusSelfTest         string   `json:"opus_self_test"`
-	OpusBaiduCBRBytes    int      `json:"opus_baidu_cbr_bytes"`
-	OpusFinalRangeNonZero bool    `json:"opus_final_range_nonzero"`
-	AccessibilityGranted bool     `json:"accessibility_granted"`
+	Version               string   `json:"version"`
+	GoVersion             string   `json:"go_version"`
+	OS                    string   `json:"os"`
+	Arch                  string   `json:"arch"`
+	DataDir               string   `json:"data_dir"`
+	BuiltinProviders      []string `json:"builtin_providers"`
+	InstalledWASMPlugins  []string `json:"installed_wasm_plugins"`
+	OpusSelfTest          string   `json:"opus_self_test"`
+	OpusBaiduCBRBytes     int      `json:"opus_baidu_cbr_bytes"`
+	OpusFinalRangeNonZero bool     `json:"opus_final_range_nonzero"`
+	AccessibilityGranted  bool     `json:"accessibility_granted"`
 }
 
 func runDoctor(args []string) error {
@@ -252,7 +252,6 @@ func runTestBuiltin(args []string) error {
 		return err
 	}
 
-	// Prepend lead silence if requested by manifest.
 	leadFrames := spec.LeadSilenceMS / 20
 	var seq uint32
 	zeroPCM := make([]int16, 320)
@@ -379,6 +378,25 @@ func extractDeepLinkArg(args []string) string {
 	return ""
 }
 
+func buildHotkeyConfigFromSettings(cfg settings.Settings) platform.HotkeyConfig {
+	var combo *platform.Combo
+	if cfg.HoldCombo != nil {
+		combo = &platform.Combo{
+			Codes: append([]uint32(nil), cfg.HoldCombo.Codes...),
+			Name:  cfg.HoldCombo.Name,
+		}
+	}
+	var tap *platform.Shortcut
+	if cfg.TapShortcut != nil {
+		tap = &platform.Shortcut{
+			Code: cfg.TapShortcut.Code,
+			Mods: cfg.TapShortcut.Mods,
+			Name: cfg.TapShortcut.Name,
+		}
+	}
+	return platform.ResolveHotkeyConfig(cfg.HoldKey, combo, tap)
+}
+
 func runDesktopApp(args []string) error {
 	dataDir := settings.DataDir()
 	mygo.App.SetName("VoiceKey")
@@ -436,7 +454,6 @@ func runDesktopApp(args []string) error {
 			})
 		}
 
-		// Register optional offline worker if model.flute is present.
 		flutePath := filepath.Join(dataDir, "offline", "model.flute")
 		if offline.Supported() {
 			if _, err := os.Stat(flutePath); err == nil {
@@ -453,7 +470,6 @@ func runDesktopApp(args []string) error {
 			}
 		}
 
-		// Load installed WASM plugins with SHA-256 verification.
 		if rf, err := pluginStore.Load(); err == nil {
 			for _, rec := range rf.Plugins {
 				m := rec.Manifest
@@ -483,7 +499,6 @@ func runDesktopApp(args []string) error {
 			}
 		}
 
-		// Register default failover routing group ("group/default").
 		members := make([]pluginrt.GroupMember, 0, len(cfg.Multi))
 		for _, mid := range cfg.Multi {
 			members = append(members, pluginrt.GroupMember{ProviderID: mid, Weight: 1})
@@ -545,6 +560,12 @@ func runDesktopApp(args []string) error {
 	settingsState.VolumeReduction.Set(float64(cfg.LowerSystemVolumePercent))
 	settingsState.OpenAtLogin.Set(cfg.Autostart)
 	settingsState.Theme.Set(cfg.Theme)
+	if cfg.HoldCombo != nil && cfg.HoldCombo.Name != "" {
+		settingsState.HoldKeyName.Set(cfg.HoldCombo.Name)
+	}
+	if cfg.TapShortcut != nil && cfg.TapShortcut.Name != "" {
+		settingsState.TapKeyName.Set(cfg.TapShortcut.Name)
+	}
 	if cfg.Onboarded {
 		settingsState.ActivePage.Set(vkui.PageRecognize)
 	}
@@ -554,6 +575,7 @@ func runDesktopApp(args []string) error {
 	soundPlayer := audio.NewSoundCuePlayer(cfg.SoundEnabled)
 
 	var hudWin, pickWin, settingsWin *mygo.Window
+	var hm *platform.HotkeyMachine
 
 	ctl := controller.NewController(controller.Config{
 		Backend:    backend,
@@ -600,12 +622,16 @@ func runDesktopApp(args []string) error {
 				})
 			},
 			OnPick: func(snap controller.PickSnapshot) {
+				showPick := len(snap.Rows) > 1 && ctlModeIsPick(snap)
+				if hm != nil {
+					hm.SetPicking(showPick)
+				}
 				if pickWin == nil {
 					return
 				}
 				pickWin.Update(func() {
 					pickState.Apply(snap)
-					if len(snap.Rows) > 1 && ctlModeIsPick(snap) {
+					if showPick {
 						x, y := pickWin.Position()
 						vkui.ResizePickWindow(pickWin, x, y, len(snap.Rows))
 						pickWin.ShowInactive()
@@ -630,8 +656,9 @@ func runDesktopApp(args []string) error {
 	defer ctl.Shutdown()
 
 	enqueueDeepLink := func(spec ipc.DeepLinkSpec) {
+		slug := filepath.Base(spec.Repo)
 		manifest := &vktypes.PluginManifest{
-			ID:        spec.Repo,
+			ID:        slug,
 			Name:      spec.Repo,
 			Version:   spec.Ref,
 			SourceURL: "https://github.com/" + spec.Repo,
@@ -650,7 +677,6 @@ func runDesktopApp(args []string) error {
 		}
 	}
 
-	// Start local JSON-RPC 2.0 IPC server for vkctl and plugin CLI hot-reload.
 	ipcSrv := ipc.NewServer(dataDir)
 	ipcSrv.Register(ipc.MethodSessionToggle, func(ctx context.Context, _ json.RawMessage) (any, error) {
 		if ctl.IsRecording() {
@@ -658,11 +684,11 @@ func runDesktopApp(args []string) error {
 			return map[string]any{"recording": false}, err
 		}
 		err := ctl.StartSession(appCtx, true)
-		return map[string]any{"recording": true}, err
+		return map[string]any{"recording": err == nil}, err
 	})
 	ipcSrv.Register(ipc.MethodSessionStart, func(_ context.Context, _ json.RawMessage) (any, error) {
 		err := ctl.StartSession(appCtx, true)
-		return map[string]any{"recording": true}, err
+		return map[string]any{"recording": err == nil}, err
 	})
 	ipcSrv.Register(ipc.MethodSessionStop, func(ctx context.Context, _ json.RawMessage) (any, error) {
 		err := ctl.StopRecording(ctx)
@@ -677,6 +703,12 @@ func runDesktopApp(args []string) error {
 		}, nil
 	})
 	reloadFn := func(_ context.Context, _ json.RawMessage) (any, error) {
+		if latestCfg, lerr := settings.LoadSettings(dataDir); lerr == nil {
+			cfg = latestCfg
+			if hm != nil {
+				hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+			}
+		}
 		pList, _, wList := loadAllProviders()
 		ctl.SetProviders(pList)
 		if settingsWin != nil {
@@ -794,9 +826,16 @@ func runDesktopApp(args []string) error {
 		}
 		settingsState.OnApproveDeepLink = func(m vktypes.PluginManifest) {
 			go func() {
-				addArgs := []string{"add", "--yes", m.ID}
+				repo := strings.TrimPrefix(m.SourceURL, "https://github.com/")
+				if repo == "" || repo == m.SourceURL {
+					repo = m.Name
+				}
+				addArgs := []string{"add", "--yes", repo}
 				if m.Version != "" {
 					addArgs = append(addArgs, "--ref", m.Version)
+				}
+				if m.SHA256 != "" {
+					addArgs = append(addArgs, "--sha256", m.SHA256)
 				}
 				_ = pluginmgr.RunPluginCLI(appCtx, addArgs, pluginmgr.CLIOptions{DataDir: dataDir})
 				_, _ = reloadFn(appCtx, nil)
@@ -844,6 +883,9 @@ func runDesktopApp(args []string) error {
 				},
 				OnTogglePause: func(p bool) {
 					paused = p
+					if hm != nil {
+						hm.SetPaused(p)
+					}
 				},
 				OnOpenSettings: func() {
 					settingsWin.Show()
@@ -864,6 +906,9 @@ func runDesktopApp(args []string) error {
 			},
 			OnTogglePause: func(p bool) {
 				paused = p
+				if hm != nil {
+					hm.SetPaused(p)
+				}
 				rebuildTray()
 			},
 			OnOpenSettings: func() {
@@ -875,15 +920,51 @@ func runDesktopApp(args []string) error {
 			},
 		})
 
-		// Start global single-modifier / chord hotkey listener.
-		hm := platform.NewHotkeyMachine(runtime.GOOS == "windows", func(code uint32, down bool) {
+		// Start global single-modifier / chord hotkey listener with loaded platform keycodes.
+		hm = platform.NewHotkeyMachine(runtime.GOOS == "windows", func(code uint32, down bool) {
 			_ = backend.InjectKey(code, down)
 		}, func(ev platform.HotEvent) {
+			switch ev.Kind {
+			case platform.HotRecorded:
+				if ev.Recorded != nil {
+					cfg.TapShortcut = &settings.Shortcut{
+						Code: ev.Recorded.Code,
+						Mods: ev.Recorded.Mods,
+						Name: ev.Recorded.Name,
+					}
+					_ = settings.SaveSettings(dataDir, cfg)
+					hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.TapKeyName.Set(ev.Recorded.Name)
+						})
+					}
+				}
+				return
+			case platform.HotRecordedHold:
+				if ev.RecordedHold != nil {
+					cfg.HoldKey = settings.CustomHold
+					cfg.HoldCombo = &settings.Combo{
+						Codes: append([]uint32(nil), ev.RecordedHold.Codes...),
+						Name:  ev.RecordedHold.Name,
+					}
+					_ = settings.SaveSettings(dataDir, cfg)
+					hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.HoldKeyName.Set(ev.RecordedHold.Name)
+						})
+					}
+				}
+				return
+			}
 			if paused {
 				return
 			}
 			_ = ctl.HandleHotEvent(appCtx, ev)
 		})
+		hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+
 		go func() {
 			_ = backend.StartHotkeyListener(appCtx, hm.Handle)
 		}()

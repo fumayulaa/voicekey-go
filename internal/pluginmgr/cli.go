@@ -139,17 +139,21 @@ func cmdAdd(store *Store, args []string, out io.Writer) error {
 	ref := fs.String("ref", "latest", "source ref or version")
 	_ = fs.Bool("yes", false, "confirm plugin network/memory permissions non-interactively")
 	_ = fs.Bool("pin", false, "pin installed plugin version")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"yes": true, "pin": true})); err != nil {
+	forceOrigin := fs.Bool("force-replace-origin", false, "replace existing plugin from a different publisher and wipe old credentials")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"yes": true, "pin": true, "force-replace-origin": true})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: voicekey plugin add <owner/repo|dir> [--ref <tag>] [--sha256 <hex>] [--yes] [--pin]")
+		return errors.New("usage: voicekey plugin add <owner/repo|dir> [--ref <tag>] [--sha256 <hex>] [--yes] [--pin] [--force-replace-origin]")
 	}
-	dir := fs.Arg(0)
+	rawSource := fs.Arg(0)
+	originSource := rawSource
+	dir := rawSource
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		// Support owner/repo GitHub release download into a temp directory
-		if strings.Count(dir, "/") == 1 && !strings.HasPrefix(dir, ".") {
-			tmpDir, dlErr := downloadGitHubReleasePlugin(dir, *ref)
+		// Support owner/repo GitHub release download into a temp directory while keeping canonical publisher origin.
+		if strings.Count(rawSource, "/") == 1 && !strings.HasPrefix(rawSource, ".") {
+			originSource = "github:" + strings.ToLower(strings.TrimSpace(rawSource))
+			tmpDir, dlErr := downloadGitHubReleasePlugin(rawSource, *ref)
 			if dlErr != nil {
 				return dlErr
 			}
@@ -165,6 +169,9 @@ func cmdAdd(store *Store, args []string, out io.Writer) error {
 	if err := json.Unmarshal(manB, &man); err != nil {
 		return fmt.Errorf("parse manifest.json: %w", err)
 	}
+	if err := ValidatePluginID(man.ID); err != nil {
+		return err
+	}
 	wasmB, err := os.ReadFile(filepath.Join(dir, "plugin.wasm"))
 	if err != nil {
 		return fmt.Errorf("read plugin.wasm: %w", err)
@@ -173,7 +180,10 @@ func cmdAdd(store *Store, args []string, out io.Writer) error {
 	if expected == "" {
 		expected = man.SHA256
 	}
-	rec, err := store.InstallOrUpdate(man, wasmB, dir, *ref, expected, true)
+	rec, err := store.InstallOrUpdateWithOptions(man, wasmB, originSource, *ref, expected, InstallOptions{
+		AllowPermExpand:    true,
+		AllowOriginReplace: *forceOrigin,
+	})
 	if err != nil {
 		return err
 	}
@@ -193,11 +203,12 @@ func cmdUpdate(store *Store, args []string, out io.Writer) error {
 	fs.SetOutput(io.Discard)
 	sha := fs.String("sha256", "", "expected SHA-256 hex digest")
 	allowExpand := fs.Bool("allow-permission-expand", false, "allow expanded allowed_hosts/auth permissions")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"allow-permission-expand": true})); err != nil {
+	forceOrigin := fs.Bool("force-replace-origin", false, "allow replacing plugin from a different origin")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"allow-permission-expand": true, "force-replace-origin": true})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: voicekey plugin update <dir> [--sha256 <hex>] [--allow-permission-expand]")
+		return errors.New("usage: voicekey plugin update <dir> [--sha256 <hex>] [--allow-permission-expand] [--force-replace-origin]")
 	}
 	dir := fs.Arg(0)
 	manB, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
@@ -208,6 +219,9 @@ func cmdUpdate(store *Store, args []string, out io.Writer) error {
 	if err := json.Unmarshal(manB, &man); err != nil {
 		return err
 	}
+	if err := ValidatePluginID(man.ID); err != nil {
+		return err
+	}
 	wasmB, err := os.ReadFile(filepath.Join(dir, "plugin.wasm"))
 	if err != nil {
 		return err
@@ -216,7 +230,10 @@ func cmdUpdate(store *Store, args []string, out io.Writer) error {
 	if expected == "" {
 		expected = man.SHA256
 	}
-	rec, err := store.InstallOrUpdate(man, wasmB, dir, "update", expected, *allowExpand)
+	rec, err := store.InstallOrUpdateWithOptions(man, wasmB, dir, "update", expected, InstallOptions{
+		AllowPermExpand:    *allowExpand,
+		AllowOriginReplace: *forceOrigin,
+	})
 	if err != nil {
 		return err
 	}
@@ -438,12 +455,16 @@ func cmdInit(args []string, out io.Writer) error {
 		return errors.New("usage: voicekey plugin init <name> [--lang go|rust]")
 	}
 	name := fs.Arg(0)
+	baseID := filepath.Base(name)
+	if err := ValidatePluginID(baseID); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(name, 0o755); err != nil {
 		return err
 	}
 	man := vktypes.PluginManifest{
-		ID:      filepath.Base(name),
-		Name:    filepath.Base(name),
+		ID:      baseID,
+		Name:    baseID,
 		Version: "0.1.0",
 		API:     "v1",
 		Kind:    "asr",
@@ -579,6 +600,9 @@ func cmdPack(args []string, out io.Writer) error {
 	}
 	var man vktypes.PluginManifest
 	if err := json.Unmarshal(manB, &man); err != nil {
+		return err
+	}
+	if err := ValidatePluginID(man.ID); err != nil {
 		return err
 	}
 	digest := ComputeSHA256(wasmB)

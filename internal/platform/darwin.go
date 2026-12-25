@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -44,6 +45,9 @@ const (
 	macKeyUp     uint16 = 126
 	macKeyDown   uint16 = 125
 
+	cfStringEncodingUTF8 uint32 = 0x08000100
+	maxMacPasteboardSnap int    = 32 * 1024 * 1024
+
 	// CoreAudio property selectors (FourCC big-endian).
 	kAudioObjectSystemObject                  uint32 = 1
 	kAudioHardwarePropertyDefaultOutputDevice uint32 = 0x644F7574 // 'dOut'
@@ -59,6 +63,15 @@ type audioObjectPropertyAddress struct {
 	selector uint32
 	scope    uint32
 	element  uint32
+}
+
+type macPasteboardRep struct {
+	uti  string
+	data []byte
+}
+
+type macPasteboardItemSnap struct {
+	reps []macPasteboardRep
 }
 
 type darwinSymbols struct {
@@ -88,13 +101,16 @@ type darwinSymbols struct {
 	cfStringCreateWithCString     func(alloc uintptr, cStr string, encoding uint32) uintptr
 	cfStringGetLength             func(str uintptr) int
 	cfStringGetCString            func(str uintptr, buf *byte, bufSize int, encoding uint32) bool
+	cfDataCreate                  func(alloc uintptr, bytes *byte, length int) uintptr
+	cfDataGetLength               func(data uintptr) int
+	cfDataGetBytePtr              func(data uintptr) uintptr
 	kCFRunLoopCommonModes         uintptr
 
 	// Accessibility / Carbon
 	axIsProcessTrusted        func() bool
 	isSecureEventInputEnabled func() bool
 
-	// ObjC runtime (AppKit NSPasteboard + NSWorkspace)
+	// ObjC runtime (AppKit NSPasteboard + NSWorkspace + NSRunningApplication)
 	objcGetClass           func(name string) uintptr
 	selRegisterName        func(name string) uintptr
 	objcAutoreleasePoolPop func(pool uintptr)
@@ -231,6 +247,9 @@ func (s *darwinSymbols) load() error {
 		purego.RegisterLibFunc(&s.cfStringCreateWithCString, coreFoundation, "CFStringCreateWithCString")
 		purego.RegisterLibFunc(&s.cfStringGetLength, coreFoundation, "CFStringGetLength")
 		purego.RegisterLibFunc(&s.cfStringGetCString, coreFoundation, "CFStringGetCString")
+		purego.RegisterLibFunc(&s.cfDataCreate, coreFoundation, "CFDataCreate")
+		purego.RegisterLibFunc(&s.cfDataGetLength, coreFoundation, "CFDataGetLength")
+		purego.RegisterLibFunc(&s.cfDataGetBytePtr, coreFoundation, "CFDataGetBytePtr")
 		if sym, err := purego.Dlsym(coreFoundation, "kCFRunLoopCommonModes"); err == nil && sym != 0 {
 			s.kCFRunLoopCommonModes = *(*uintptr)(unsafe.Pointer(sym))
 		}
@@ -455,8 +474,16 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 	defer macSym.objcAutoreleasePoolPop(pool)
 
 	pb := macPasteboardGeneral()
-	saved := macPasteboardReadString(pb)
-	macPasteboardWriteString(pb, text)
+	if pb == 0 {
+		return errors.New("platform/darwin: NSPasteboard generalPasteboard returned nil")
+	}
+	saved, err := macPasteboardSnapshot(pb)
+	if err != nil {
+		return err
+	}
+	if err := macPasteboardWriteString(pb, text); err != nil {
+		return err
+	}
 	afterWrite := macPasteboardChangeCount(pb)
 
 	b.postKey(macKeyV, true, cgFlagCmd)
@@ -471,8 +498,8 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 		restorePool := macSym.objcAutoreleasePoolPsh()
 		defer macSym.objcAutoreleasePoolPop(restorePool)
 		p := macPasteboardGeneral()
-		if macPasteboardChangeCount(p) == afterWrite {
-			macPasteboardWriteString(p, saved)
+		if p != 0 && macPasteboardChangeCount(p) == afterWrite {
+			_ = macPasteboardRestore(p, saved)
 		}
 	}()
 	return nil
@@ -493,6 +520,26 @@ func macObjcCall2(obj, sel, a1, a2 uintptr) uintptr {
 	return r
 }
 
+func macCFStringToGo(nsStr uintptr) string {
+	if nsStr == 0 {
+		return ""
+	}
+	length := macSym.cfStringGetLength(nsStr)
+	if length <= 0 {
+		return ""
+	}
+	buf := make([]byte, length*4+1)
+	if !macSym.cfStringGetCString(nsStr, &buf[0], len(buf), cfStringEncodingUTF8) {
+		return ""
+	}
+	for i, c := range buf {
+		if c == 0 {
+			return string(buf[:i])
+		}
+	}
+	return string(buf)
+}
+
 func macPasteboardGeneral() uintptr {
 	cls := macSym.objcGetClass("NSPasteboard")
 	sel := macSym.selRegisterName("generalPasteboard")
@@ -506,51 +553,144 @@ func macPasteboardChangeCount(pb uintptr) int {
 	return int(macObjcCall0(pb, macSym.selRegisterName("changeCount")))
 }
 
-func macPasteboardReadString(pb uintptr) string {
-	if pb == 0 {
-		return ""
+// macPasteboardSnapshot captures all NSPasteboardItems and all UTI data representations
+// before clearContents. If an item contains promised/non-materializable data or exceeds the
+// safe snapshot budget, it returns ErrClipboardRichContentPreserved so clearContents is NOT called.
+func macPasteboardSnapshot(pb uintptr) ([]macPasteboardItemSnap, error) {
+	itemsArr := macObjcCall0(pb, macSym.selRegisterName("pasteboardItems"))
+	if itemsArr == 0 {
+		return nil, nil
 	}
-	nsType := macSym.cfStringCreateWithCString(0, "public.utf8-plain-text", 0x08000100)
-	if nsType == 0 {
-		return ""
+	selCount := macSym.selRegisterName("count")
+	selObjAt := macSym.selRegisterName("objectAtIndex:")
+	selTypes := macSym.selRegisterName("types")
+	selDataForType := macSym.selRegisterName("dataForType:")
+
+	itemCount := int(macObjcCall0(itemsArr, selCount))
+	if itemCount == 0 {
+		return nil, nil
 	}
-	defer macSym.cfRelease(nsType)
-	nsStr := macObjcCall1(pb, macSym.selRegisterName("stringForType:"), nsType)
-	if nsStr == 0 {
-		return ""
-	}
-	length := macSym.cfStringGetLength(nsStr)
-	buf := make([]byte, length*4+1)
-	if !macSym.cfStringGetCString(nsStr, &buf[0], len(buf), 0x08000100) {
-		return ""
-	}
-	for i, c := range buf {
-		if c == 0 {
-			return string(buf[:i])
+
+	out := make([]macPasteboardItemSnap, 0, itemCount)
+	totalBytes := 0
+	for i := 0; i < itemCount; i++ {
+		item := macObjcCall1(itemsArr, selObjAt, uintptr(i))
+		if item == 0 {
+			continue
+		}
+		typesArr := macObjcCall0(item, selTypes)
+		if typesArr == 0 {
+			continue
+		}
+		tCount := int(macObjcCall0(typesArr, selCount))
+		var snapItem macPasteboardItemSnap
+		for j := 0; j < tCount; j++ {
+			nsUTI := macObjcCall1(typesArr, selObjAt, uintptr(j))
+			uti := macCFStringToGo(nsUTI)
+			if uti == "" {
+				continue
+			}
+			nsData := macObjcCall1(item, selDataForType, nsUTI)
+			if nsData == 0 {
+				return nil, ErrClipboardRichContentPreserved
+			}
+			dLen := macSym.cfDataGetLength(nsData)
+			if dLen < 0 || totalBytes+dLen > maxMacPasteboardSnap {
+				return nil, ErrClipboardRichContentPreserved
+			}
+			var raw []byte
+			if dLen > 0 {
+				ptr := macSym.cfDataGetBytePtr(nsData)
+				if ptr == 0 {
+					return nil, ErrClipboardRichContentPreserved
+				}
+				raw = make([]byte, dLen)
+				copy(raw, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), dLen))
+				totalBytes += dLen
+			}
+			snapItem.reps = append(snapItem.reps, macPasteboardRep{uti: uti, data: raw})
+		}
+		if len(snapItem.reps) > 0 {
+			out = append(out, snapItem)
 		}
 	}
-	return string(buf)
+	return out, nil
 }
 
-func macPasteboardWriteString(pb uintptr, text string) {
+func macPasteboardRestore(pb uintptr, items []macPasteboardItemSnap) error {
 	if pb == 0 {
-		return
+		return errors.New("platform/darwin: nil pasteboard")
+	}
+	macObjcCall0(pb, macSym.selRegisterName("clearContents"))
+	if len(items) == 0 {
+		return nil
+	}
+	mutArrCls := macSym.objcGetClass("NSMutableArray")
+	itemCls := macSym.objcGetClass("NSPasteboardItem")
+	selArrayWithCap := macSym.selRegisterName("arrayWithCapacity:")
+	selAddObj := macSym.selRegisterName("addObject:")
+	selAlloc := macSym.selRegisterName("alloc")
+	selInit := macSym.selRegisterName("init")
+	selRelease := macSym.selRegisterName("release")
+	selSetData := macSym.selRegisterName("setData:forType:")
+	selWriteObjects := macSym.selRegisterName("writeObjects:")
+
+	arr := macObjcCall1(mutArrCls, selArrayWithCap, uintptr(len(items)))
+	if arr == 0 {
+		return errors.New("platform/darwin: NSMutableArray allocation failed")
+	}
+	for _, snapItem := range items {
+		pbItem := macObjcCall0(macObjcCall0(itemCls, selAlloc), selInit)
+		if pbItem == 0 {
+			continue
+		}
+		for _, rep := range snapItem.reps {
+			nsUTI := macSym.cfStringCreateWithCString(0, rep.uti, cfStringEncodingUTF8)
+			if nsUTI == 0 {
+				continue
+			}
+			var bPtr *byte
+			if len(rep.data) > 0 {
+				bPtr = &rep.data[0]
+			}
+			cfData := macSym.cfDataCreate(0, bPtr, len(rep.data))
+			if cfData != 0 {
+				macObjcCall2(pbItem, selSetData, cfData, nsUTI)
+				macSym.cfRelease(cfData)
+			}
+			macSym.cfRelease(nsUTI)
+		}
+		macObjcCall1(arr, selAddObj, pbItem)
+		macObjcCall0(pbItem, selRelease)
+	}
+	if macObjcCall1(pb, selWriteObjects, arr) == 0 {
+		return errors.New("platform/darwin: NSPasteboard writeObjects failed")
+	}
+	return nil
+}
+
+func macPasteboardWriteString(pb uintptr, text string) error {
+	if pb == 0 {
+		return errors.New("platform/darwin: nil pasteboard")
 	}
 	macObjcCall0(pb, macSym.selRegisterName("clearContents"))
 	if text == "" {
-		return
+		return nil
 	}
-	nsType := macSym.cfStringCreateWithCString(0, "public.utf8-plain-text", 0x08000100)
+	nsType := macSym.cfStringCreateWithCString(0, "public.utf8-plain-text", cfStringEncodingUTF8)
 	if nsType == 0 {
-		return
+		return errors.New("platform/darwin: CFString UTI allocation failed")
 	}
 	defer macSym.cfRelease(nsType)
-	nsStr := macSym.cfStringCreateWithCString(0, text, 0x08000100)
+	nsStr := macSym.cfStringCreateWithCString(0, text, cfStringEncodingUTF8)
 	if nsStr == 0 {
-		return
+		return errors.New("platform/darwin: CFString payload allocation failed")
 	}
 	defer macSym.cfRelease(nsStr)
-	macObjcCall2(pb, macSym.selRegisterName("setString:forType:"), nsStr, nsType)
+	if macObjcCall2(pb, macSym.selRegisterName("setString:forType:"), nsStr, nsType) == 0 {
+		return errors.New("platform/darwin: NSPasteboard setString:forType: failed")
+	}
+	return nil
 }
 
 func (b *darwinBackend) IsAccessibilityGranted() bool {
@@ -572,10 +712,54 @@ func (b *darwinBackend) IsSecureInputActive() bool {
 }
 
 func (b *darwinBackend) FrontApplication() FrontApp {
-	return FrontApp{}
+	if err := macSym.load(); err != nil {
+		return FrontApp{}
+	}
+	pool := macSym.objcAutoreleasePoolPsh()
+	defer macSym.objcAutoreleasePoolPop(pool)
+
+	wsCls := macSym.objcGetClass("NSWorkspace")
+	if wsCls == 0 {
+		return FrontApp{}
+	}
+	ws := macObjcCall0(wsCls, macSym.selRegisterName("sharedWorkspace"))
+	if ws == 0 {
+		return FrontApp{}
+	}
+	app := macObjcCall0(ws, macSym.selRegisterName("frontmostApplication"))
+	if app == 0 {
+		return FrontApp{}
+	}
+	pid := int(int32(macObjcCall0(app, macSym.selRegisterName("processIdentifier"))))
+	bundleID := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("bundleIdentifier")))
+	name := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("localizedName")))
+	return FrontApp{
+		Name:     name,
+		BundleID: bundleID,
+		PID:      pid,
+	}
 }
 
-func (b *darwinBackend) RestoreFrontApp(_ FrontApp) error {
+func (b *darwinBackend) RestoreFrontApp(app FrontApp) error {
+	if app.PID <= 0 {
+		return nil
+	}
+	if err := macSym.load(); err != nil {
+		return err
+	}
+	pool := macSym.objcAutoreleasePoolPsh()
+	defer macSym.objcAutoreleasePoolPop(pool)
+
+	cls := macSym.objcGetClass("NSRunningApplication")
+	if cls == 0 {
+		return nil
+	}
+	runApp := macObjcCall1(cls, macSym.selRegisterName("runningApplicationWithProcessIdentifier:"), uintptr(int32(app.PID)))
+	if runApp == 0 {
+		return nil
+	}
+	// NSApplicationActivateIgnoringOtherApps = 1 << 1
+	macObjcCall1(runApp, macSym.selRegisterName("activateWithOptions:"), 2)
 	return nil
 }
 
@@ -630,7 +814,7 @@ func (v *darwinVolumeBackend) snapshotDeviceID(devID uint32) (OutputVolumeSnapsh
 	}
 	defer macSym.cfRelease(uidRef)
 	var buf [256]byte
-	if !macSym.cfStringGetCString(uidRef, &buf[0], len(buf), 0x08000100) {
+	if !macSym.cfStringGetCString(uidRef, &buf[0], len(buf), cfStringEncodingUTF8) {
 		return OutputVolumeSnapshot{}, false
 	}
 	uid := ""
