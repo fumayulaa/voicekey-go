@@ -51,6 +51,6 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath -ldflags="-s -w" 
 
 (
   cd "$OUT_DIR"
-  sha256sum *.tar.gz *.zip plugins/mock-ws-asr/plugin.wasm > SHA256SUMS
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum *.tar.gz *.zip plugins/mock-ws-asr/plugin.wasm > SHA256SUMS; else shasum -a 256 *.tar.gz *.zip plugins/mock-ws-asr/plugin.wasm > SHA256SUMS; fi
 )
 echo "==> Done! Artifacts and SHA256SUMS written to $OUT_DIR"

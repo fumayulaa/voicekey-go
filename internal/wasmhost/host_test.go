@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,7 +93,16 @@ func TestMockWSASREndToEnd(t *testing.T) {
 	wasmPath := filepath.Join("..", "..", "examples", "plugins", "mock-ws-asr", "plugin.wasm")
 	wasmBytes, err := os.ReadFile(wasmPath)
 	if err != nil {
-		t.Fatalf("read mock-ws-asr plugin.wasm: %v", err)
+		tmpWasm := filepath.Join(t.TempDir(), "plugin.wasm")
+		cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", tmpWasm, filepath.Join("..", "..", "examples", "plugins", "mock-ws-asr"))
+		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+		if out, bErr := cmd.CombinedOutput(); bErr != nil {
+			t.Fatalf("build mock-ws-asr plugin.wasm: %v\n%s", bErr, string(out))
+		}
+		wasmBytes, err = os.ReadFile(tmpWasm)
+		if err != nil {
+			t.Fatalf("read built mock-ws-asr plugin.wasm: %v", err)
+		}
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
