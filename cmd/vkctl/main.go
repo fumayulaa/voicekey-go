@@ -26,7 +26,7 @@ func main() {
 
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] <toggle|start|stop|status|reload|deeplink URL>")
+		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] <toggle|start|stop|status|commit-pending|dismiss-pending|reload|deeplink URL>")
 		os.Exit(2)
 	}
 
@@ -47,6 +47,10 @@ func main() {
 		method = ipc.MethodSessionStop
 	case "status":
 		method = ipc.MethodSessionStatus
+	case "commit-pending":
+		method = ipc.MethodSessionCommitPending
+	case "dismiss-pending":
+		method = ipc.MethodSessionDismissPending
 	case "reload", "reload-plugins":
 		method = ipc.MethodPluginReload
 	case "deeplink":

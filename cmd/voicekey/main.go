@@ -35,7 +35,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.2"
+const AppVersion = "1.0.3"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -116,7 +116,6 @@ func runDoctor(args []string) error {
 		wasmIDs = append(wasmIDs, fmt.Sprintf("%s@%s(enabled=%v)", rec.Manifest.ID, rec.Manifest.Version, rec.Enabled))
 	}
 
-	// Self-test embedded wazero libopus.wasm (Baidu 32kbps 20ms CBR -> 80 bytes + non-zero finalRange).
 	ctx := context.Background()
 	enc, err := opus.NewEncoder(ctx, opus.Config{
 		SampleRate: 16000,
@@ -578,6 +577,16 @@ func runDesktopApp(args []string) error {
 
 	var hudWin, pickWin, settingsWin *mygo.Window
 	var hm *platform.HotkeyMachine
+	var stateMu sync.Mutex
+	var pickActive, hudPending bool
+	syncHotkeyPicking := func() {
+		stateMu.Lock()
+		picking := pickActive || hudPending
+		stateMu.Unlock()
+		if hm != nil {
+			hm.SetPicking(picking)
+		}
+	}
 
 	ctl := controller.NewController(controller.Config{
 		Backend:    backend,
@@ -611,12 +620,17 @@ func runDesktopApp(args []string) error {
 		},
 		Callbacks: controller.Callbacks{
 			OnHud: func(snap controller.HudSnapshot) {
+				stateMu.Lock()
+				hudPending = snap.PendingConfirm
+				stateMu.Unlock()
+				syncHotkeyPicking()
 				if hudWin == nil {
 					return
 				}
 				hudWin.Update(func() {
 					hudState.Apply(snap)
-					if snap.Mode != controller.ModeIdle || snap.Err != "" {
+					hudWin.SetIgnoreMouseEvents(!snap.PendingConfirm)
+					if snap.Mode != controller.ModeIdle || snap.PendingConfirm || snap.Err != "" {
 						hudWin.ShowInactive()
 					} else {
 						hudWin.Hide()
@@ -625,9 +639,10 @@ func runDesktopApp(args []string) error {
 			},
 			OnPick: func(snap controller.PickSnapshot) {
 				showPick := len(snap.Rows) > 1 && ctlModeIsPick(snap)
-				if hm != nil {
-					hm.SetPicking(showPick)
-				}
+				stateMu.Lock()
+				pickActive = showPick
+				stateMu.Unlock()
+				syncHotkeyPicking()
 				if pickWin == nil {
 					return
 				}
@@ -656,6 +671,15 @@ func runDesktopApp(args []string) error {
 		},
 	})
 	defer ctl.Shutdown()
+
+	hudState.OnConfirmPending = func() {
+		go func() {
+			_ = ctl.ConfirmPendingCommit(appCtx)
+		}()
+	}
+	hudState.OnDismissPending = func() {
+		ctl.DismissPendingCommit()
+	}
 
 	enqueueDeepLink := func(spec ipc.DeepLinkSpec) {
 		slug := filepath.Base(spec.Repo)
@@ -696,12 +720,27 @@ func runDesktopApp(args []string) error {
 		err := ctl.StopRecording(ctx)
 		return map[string]any{"recording": false}, err
 	})
+	ipcSrv.Register(ipc.MethodSessionCommitPending, func(ctx context.Context, _ json.RawMessage) (any, error) {
+		txt := ctl.PendingTranscript()
+		if err := ctl.ConfirmPendingCommit(ctx); err != nil {
+			return map[string]any{"committed": false, "pending_text": ctl.PendingTranscript()}, err
+		}
+		return map[string]any{"committed": txt != "", "text": txt}, nil
+	})
+	ipcSrv.Register(ipc.MethodSessionDismissPending, func(_ context.Context, _ json.RawMessage) (any, error) {
+		had := ctl.PendingTranscript() != ""
+		ctl.DismissPendingCommit()
+		return map[string]any{"dismissed": had}, nil
+	})
 	ipcSrv.Register(ipc.MethodSessionStatus, func(_ context.Context, _ json.RawMessage) (any, error) {
+		pt := ctl.PendingTranscript()
 		return map[string]any{
-			"version":   AppVersion,
-			"mode":      ctl.Mode().String(),
-			"recording": ctl.IsRecording(),
-			"channel":   cfg.Channel,
+			"version":         AppVersion,
+			"mode":            ctl.Mode().String(),
+			"recording":       ctl.IsRecording(),
+			"channel":         cfg.Channel,
+			"pending_confirm": pt != "",
+			"pending_text":    pt,
 		}, nil
 	})
 	reloadFn := func(_ context.Context, _ json.RawMessage) (any, error) {
@@ -832,7 +871,7 @@ func runDesktopApp(args []string) error {
 				if repo == "" || repo == m.SourceURL {
 					repo = m.Name
 				}
-				addArgs := []string{"add", "--yes", repo}
+				addArgs := []string{"add", "--github", "--yes", repo}
 				if m.Version != "" {
 					addArgs = append(addArgs, "--ref", m.Version)
 				}
@@ -922,7 +961,6 @@ func runDesktopApp(args []string) error {
 			},
 		})
 
-		// Start global single-modifier / chord hotkey listener with loaded platform keycodes.
 		hm = platform.NewHotkeyMachine(runtime.GOOS == "windows", func(code uint32, down bool) {
 			_ = backend.InjectKey(code, down)
 		}, func(ev platform.HotEvent) {
@@ -966,6 +1004,7 @@ func runDesktopApp(args []string) error {
 			_ = ctl.HandleHotEvent(appCtx, ev)
 		})
 		hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+		syncHotkeyPicking()
 
 		go func() {
 			_ = backend.StartHotkeyListener(appCtx, hm.Handle)

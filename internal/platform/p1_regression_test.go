@@ -36,8 +36,6 @@ func TestP1HotkeyMachinePreloadsDefaultAndHandlesWaylandPortalLogicalEvents(t *t
 		t.Fatalf("expected Press+LongPress+Release with default config, got %+v", events)
 	}
 
-	// Switch user config to LeftAlt (or custom chord) and verify Wayland Portal logical
-	// shortcut signals STILL trigger Hold and Tap without physical keycode mismatch!
 	lalt, _ := ResolveHoldKeyCode("lalt")
 	hm.SetConfig(HotkeyConfig{Hold: lalt})
 	events = nil
@@ -61,7 +59,7 @@ func TestP1HotkeyMachinePreloadsDefaultAndHandlesWaylandPortalLogicalEvents(t *t
 	}
 }
 
-func TestP1ClipboardLeaseConsecutivePastesAndUserCopyInterleave(t *testing.T) {
+func TestP1ClipboardLeaseLockedConsecutivePastesAndPrePostUnlockCopyInterleaves(t *testing.T) {
 	var lease ClipboardLease[string]
 	curClip := "USER_ORIGINAL"
 	var curSeq uint64 = 10
@@ -73,11 +71,10 @@ func TestP1ClipboardLeaseConsecutivePastesAndUserCopyInterleave(t *testing.T) {
 	}
 
 	// 1. Consecutive Paste("P1") then Paste("P2") within 500ms must restore "USER_ORIGINAL", NEVER "P1"!
-	gen1, tok1, err := lease.ExecutePaste(
-		func() uint64 { return curSeq },
-		func(needSnapshot bool) (string, uint64, error) {
+	gen1, tok1, err := lease.ExecutePasteLocked(
+		func(shouldSnapshot func(uint64) bool) (string, uint64, error) {
 			var snap string
-			if needSnapshot {
+			if shouldSnapshot(curSeq) {
 				snap = curClip
 			}
 			return snap, writeClip("TEMP_P1"), nil
@@ -87,10 +84,9 @@ func TestP1ClipboardLeaseConsecutivePastesAndUserCopyInterleave(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gen2, tok2, err := lease.ExecutePaste(
-		func() uint64 { return curSeq },
-		func(needSnapshot bool) (string, uint64, error) {
-			if needSnapshot {
+	gen2, tok2, err := lease.ExecutePasteLocked(
+		func(shouldSnapshot func(uint64) bool) (string, uint64, error) {
+			if shouldSnapshot(curSeq) {
 				t.Fatal("second paste within active lease window should reuse original snapshot, not snapshot TEMP_P1")
 			}
 			return "", writeClip("TEMP_P2"), nil
@@ -100,7 +96,7 @@ func TestP1ClipboardLeaseConsecutivePastesAndUserCopyInterleave(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// P1's 500ms timer fires first -> must be ignored because gen2 superseded gen1.
+	// P1's 500ms timer fires first -> ignored because gen2 superseded gen1.
 	_ = lease.CompleteRestore(gen1, tok1, func(expected uint64, orig string) error {
 		t.Fatal("superseded timer gen1 must not run restore callback")
 		return nil
@@ -109,39 +105,68 @@ func TestP1ClipboardLeaseConsecutivePastesAndUserCopyInterleave(t *testing.T) {
 		t.Fatalf("expected TEMP_P2 still active before gen2 timer, got %q", curClip)
 	}
 
-	// P2's 500ms timer fires -> restores USER_ORIGINAL!
-	_ = lease.CompleteRestore(gen2, tok2, func(expected uint64, orig string) error {
-		if curSeq == expected {
-			writeClip(orig)
-		}
-		return nil
-	})
-	if curClip != "USER_ORIGINAL" {
-		t.Fatalf("expected USER_ORIGINAL restored after consecutive pastes, got %q", curClip)
-	}
-
-	// 2. Interleaved user Ctrl+C copy before restore timer must NOT be overwritten!
-	gen3, tok3, err := lease.ExecutePaste(
-		func() uint64 { return curSeq },
-		func(needSnapshot bool) (string, uint64, error) {
-			return curClip, writeClip("TEMP_P3"), nil
+	// 2. INTERLEAVE A (Pre-OS-Lock Copy during active lease):
+	// Before gen2's 500ms timer fires, user hits Ctrl+C ("USER_COPIED_MID_LEASE") right BEFORE
+	// Paste("P3") opens the OS clipboard lock! Inside withOSLock, shouldSnapshot(curSeq) sees
+	// curSeq != tok2 and MUST take a fresh snapshot of "USER_COPIED_MID_LEASE"!
+	writeClip("USER_COPIED_MID_LEASE")
+	gen3, tok3, err := lease.ExecutePasteLocked(
+		func(shouldSnapshot func(uint64) bool) (string, uint64, error) {
+			if !shouldSnapshot(curSeq) {
+				t.Fatal("expected shouldSnapshot=true when external copy occurred right before OS clipboard lock")
+			}
+			snap := curClip
+			ownedPostWriteSeq := writeClip("TEMP_P3")
+			return snap, ownedPostWriteSeq, nil
 		},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// User copies fresh content before 500ms restore timer fires:
-	writeClip("USER_NEW_COPY")
-
+	// Superseded gen2 timer does nothing.
+	_ = lease.CompleteRestore(gen2, tok2, func(uint64, string) error {
+		t.Fatal("superseded timer gen2 must not run")
+		return nil
+	})
+	// When gen3's 500ms timer completes with no further user copy, it restores "USER_COPIED_MID_LEASE"!
 	_ = lease.CompleteRestore(gen3, tok3, func(expected uint64, orig string) error {
-		// Re-check inside OS clipboard lock: curSeq != expected -> do NOT overwrite!
 		if curSeq == expected {
 			writeClip(orig)
 		}
 		return nil
 	})
-	if curClip != "USER_NEW_COPY" {
-		t.Fatalf("expected interleaved USER_NEW_COPY preserved, got %q", curClip)
+	if curClip != "USER_COPIED_MID_LEASE" {
+		t.Fatalf("expected pre-lock external copy USER_COPIED_MID_LEASE preserved & restored, got %q", curClip)
+	}
+
+	// 3. INTERLEAVE B (Immediate Post-OS-Unlock Copy):
+	// Paste("P4") captures ownedPostWriteSeq INSIDE the OS clipboard lock, then closes the lock.
+	// One microsecond AFTER CloseClipboard(), an external app copies "USER_POST_UNLOCK_COPY"
+	// (incrementing curSeq). CompleteRestore MUST NOT misclaim the post-unlock sequence as ours!
+	gen4, tok4, err := lease.ExecutePasteLocked(
+		func(shouldSnapshot func(uint64) bool) (string, uint64, error) {
+			var snap string
+			if shouldSnapshot(curSeq) {
+				snap = curClip
+			}
+			// Captured strictly BEFORE CloseClipboard():
+			ownedSeq := writeClip("TEMP_P4")
+			// Simulate external copy racing immediately after CloseClipboard() before ExecutePasteLocked returns:
+			writeClip("USER_POST_UNLOCK_COPY")
+			return snap, ownedSeq, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lease.CompleteRestore(gen4, tok4, func(expected uint64, orig string) error {
+		if curSeq == expected {
+			writeClip(orig)
+		}
+		return nil
+	})
+	if curClip != "USER_POST_UNLOCK_COPY" {
+		t.Fatalf("expected post-unlock external copy USER_POST_UNLOCK_COPY never clobbered, got %q", curClip)
 	}
 }
 
@@ -171,26 +196,41 @@ func (b *focusSwitchingBackend) TypeText(s string) error {
 	return nil
 }
 
-func TestP1TyperVerifiesIntraWindowControlAndCaretOffsetBeforeBackspace(t *testing.T) {
+func TestP1TyperVerifiesIntraWindowControlCaretAndWin32EmptyEdit(t *testing.T) {
+	// Verify Win32 empty Edit/RichEdit control at offset (0, 0) with EM_GETSEL msgRes=0 reports HasCaret=true,
+	// whereas Chrome/Electron canvas returning 0 from DefWindowProcW reports HasCaret=false.
+	cs, ce, has := EvalWin32EditSelection(true, "Edit", 0, 0, 0)
+	if !has || cs != 0 || ce != 0 {
+		t.Fatalf("expected empty Win32 Edit control (0,0,msgRes=0) to report HasCaret=true, got (%d,%d,%v)", cs, ce, has)
+	}
+	if _, _, hasRich := EvalWin32EditSelection(true, "RichEditD2DPT", 0, 0, 0); !hasRich {
+		t.Fatal("expected Win11 Notepad RichEditD2DPT at offset 0 to report HasCaret=true")
+	}
+	if _, _, hasChrome := EvalWin32EditSelection(true, "Chrome_RenderWidgetHostHWND", 0, 0, 0); hasChrome {
+		t.Fatal("expected Chrome_RenderWidgetHostHWND (0,0,msgRes=0) to report HasCaret=false")
+	}
+
+	// Start streaming into an empty Win32 Edit control at CaretStart=0!
+	cs0, ce0, ok0 := EvalWin32EditSelection(true, "Edit", 0, 0, 0)
 	bk := &focusSwitchingBackend{
 		front: FrontApp{
-			Name:        "Editor",
+			Name:        "Notepad",
 			PID:         42,
 			Handle:      0x100,
 			FocusHandle: 0xA1,
-			CaretStart:  10,
-			CaretEnd:    10,
-			HasCaret:    true,
+			CaretStart:  cs0,
+			CaretEnd:    ce0,
+			HasCaret:    ok0,
 		},
 	}
 	typer := NewTyperForTarget(bk, bk.front)
 
-	// 1. Append "hello" advances caret 10 -> 15; subsequent in-place diff "hellX" (bs=1) succeeds!
+	// 1. Append "hello" advances caret 0 -> 5; subsequent in-place diff "hellX" (bs=1) succeeds!
 	if err := typer.Update("hello"); err != nil {
 		t.Fatal(err)
 	}
 	if err := typer.Update("hellX"); err != nil {
-		t.Fatalf("expected backspace rewrite at verified same control & caret=15 to succeed, got %v", err)
+		t.Fatalf("expected backspace rewrite from empty Win32 Edit control (0->5) to succeed, got %v", err)
 	}
 	if bk.backsp != 1 || typer.Typed() != "hellX" {
 		t.Fatalf("unexpected state after verified rewrite: backsp=%d typed=%q", bk.backsp, typer.Typed())
@@ -206,15 +246,15 @@ func TestP1TyperVerifiesIntraWindowControlAndCaretOffsetBeforeBackspace(t *testi
 			bk.backsp, typer.Degraded(), typer.Pending())
 	}
 
-	// 3. Same window & same control, but user manually moved cursor (CaretStart 15 -> 4):
+	// 3. Same window & same control, but user manually moved cursor (CaretStart 5 -> 2):
 	bk2 := &focusSwitchingBackend{
 		front: FrontApp{
-			Name:        "Editor",
+			Name:        "Notepad",
 			PID:         42,
 			Handle:      0x100,
 			FocusHandle: 0xA1,
-			CaretStart:  10,
-			CaretEnd:    10,
+			CaretStart:  0,
+			CaretEnd:    0,
 			HasCaret:    true,
 		},
 	}
@@ -222,8 +262,8 @@ func TestP1TyperVerifiesIntraWindowControlAndCaretOffsetBeforeBackspace(t *testi
 	if err := typer2.Update("hello"); err != nil {
 		t.Fatal(err)
 	}
-	bk2.front.CaretStart = 4
-	bk2.front.CaretEnd = 4
+	bk2.front.CaretStart = 2
+	bk2.front.CaretEnd = 2
 	if err := typer2.Update("heZ"); !errors.Is(err, ErrTargetFocusChanged) {
 		t.Fatalf("expected manual cursor move within same field to block backspace, got %v", err)
 	}

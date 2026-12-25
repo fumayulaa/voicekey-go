@@ -21,7 +21,7 @@ jobs:
       - name: Build 6-Platform Archives & Debian Packages
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-1.0.2}"
+          VERSION="${VERSION:-1.0.3}"
           chmod +x scripts/build-all.sh scripts/package-linux.sh
           VERSION="$VERSION" ./scripts/build-all.sh
           VERSION="$VERSION" ./scripts/package-linux.sh
@@ -35,7 +35,7 @@ jobs:
             dist/plugins/mock-ws-asr/plugin.wasm
 
   build-macos-dmg:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -45,7 +45,7 @@ jobs:
       - name: Package Universal VoiceKey.app & DMG
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-1.0.2}"
+          VERSION="${VERSION:-1.0.3}"
           chmod +x scripts/package-macos.sh
           VERSION="$VERSION" ./scripts/package-macos.sh
       - uses: actions/upload-artifact@v4

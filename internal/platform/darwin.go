@@ -492,9 +492,9 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 		return errors.New("platform/darwin: NSPasteboard generalPasteboard returned nil")
 	}
 
-	leaseGen, afterWrite, err := b.clipLease.ExecutePaste(
-		func() uint64 { return uint64(macPasteboardChangeCount(pb)) },
-		func(needSnapshot bool) ([]macPasteboardItemSnap, uint64, error) {
+	leaseGen, afterWrite, err := b.clipLease.ExecutePasteLocked(
+		func(shouldSnapshot func(uint64) bool) ([]macPasteboardItemSnap, uint64, error) {
+			needSnapshot := shouldSnapshot(uint64(macPasteboardChangeCount(pb)))
 			var saved []macPasteboardItemSnap
 			if needSnapshot {
 				var serr error
@@ -503,10 +503,11 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 					return nil, 0, serr
 				}
 			}
-			if werr := macPasteboardWriteString(pb, text); werr != nil {
+			ownedCount, werr := macPasteboardWriteString(pb, text)
+			if werr != nil {
 				return nil, 0, werr
 			}
-			return saved, uint64(macPasteboardChangeCount(pb)), nil
+			return saved, ownedCount, nil
 		},
 	)
 	if err != nil {
@@ -696,28 +697,28 @@ func macPasteboardRestore(pb uintptr, items []macPasteboardItemSnap) error {
 	return nil
 }
 
-func macPasteboardWriteString(pb uintptr, text string) error {
+func macPasteboardWriteString(pb uintptr, text string) (uint64, error) {
 	if pb == 0 {
-		return errors.New("platform/darwin: nil pasteboard")
+		return 0, errors.New("platform/darwin: nil pasteboard")
 	}
-	macObjcCall0(pb, macSym.selRegisterName("clearContents"))
+	ownedCount := uint64(macObjcCall0(pb, macSym.selRegisterName("clearContents")))
 	if text == "" {
-		return nil
+		return ownedCount, nil
 	}
 	nsType := macSym.cfStringCreateWithCString(0, "public.utf8-plain-text", cfStringEncodingUTF8)
 	if nsType == 0 {
-		return errors.New("platform/darwin: CFString UTI allocation failed")
+		return 0, errors.New("platform/darwin: CFString UTI allocation failed")
 	}
 	defer macSym.cfRelease(nsType)
 	nsStr := macSym.cfStringCreateWithCString(0, text, cfStringEncodingUTF8)
 	if nsStr == 0 {
-		return errors.New("platform/darwin: CFString payload allocation failed")
+		return 0, errors.New("platform/darwin: CFString payload allocation failed")
 	}
 	defer macSym.cfRelease(nsStr)
 	if macObjcCall2(pb, macSym.selRegisterName("setString:forType:"), nsStr, nsType) == 0 {
-		return errors.New("platform/darwin: NSPasteboard setString:forType: failed")
+		return 0, errors.New("platform/darwin: NSPasteboard setString:forType: failed")
 	}
-	return nil
+	return ownedCount, nil
 }
 
 func (b *darwinBackend) IsAccessibilityGranted() bool {

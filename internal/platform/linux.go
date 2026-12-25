@@ -514,15 +514,16 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 			s, _ := readCmdStdout("wl-paste")
 			return s
 		}
-		gen, tok, err := b.clipLease.ExecutePaste(
-			func() uint64 { return hashTextToken(readCur()) },
-			func(needSnapshot bool) (string, uint64, error) {
+		gen, tok, err := b.clipLease.ExecutePasteLocked(
+			func(shouldSnapshot func(uint64) bool) (string, uint64, error) {
+				curStr := readCur()
+				needSnapshot := shouldSnapshot(hashTextToken(curStr))
 				var snap string
 				if needSnapshot {
 					if typesOut, err := readCmdStdout("wl-paste", "--list-types"); err == nil && hasNonTextMIME(typesOut) {
 						return "", 0, ErrClipboardRichContentPreserved
 					}
-					snap = readCur()
+					snap = curStr
 				}
 				if err := writeCmdStdin("wl-copy", text); err != nil {
 					return "", 0, err
@@ -545,6 +546,9 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 			case <-time.After(PasteRestoreDelay):
 			}
 			_ = b.clipLease.CompleteRestore(gen, tok, func(expected uint64, orig string) error {
+				if typesOut, err := readCmdStdout("wl-paste", "--list-types"); err == nil && hasNonTextMIME(typesOut) {
+					return nil
+				}
 				if hashTextToken(readCur()) == expected {
 					return writeCmdStdin("wl-copy", orig)
 				}
@@ -575,9 +579,10 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 		s, _ := readCmdStdout(pasteBin, pasteArgs...)
 		return s
 	}
-	gen, tok, err := b.clipLease.ExecutePaste(
-		func() uint64 { return hashTextToken(readCur()) },
-		func(needSnapshot bool) (string, uint64, error) {
+	gen, tok, err := b.clipLease.ExecutePasteLocked(
+		func(shouldSnapshot func(uint64) bool) (string, uint64, error) {
+			curStr := readCur()
+			needSnapshot := shouldSnapshot(hashTextToken(curStr))
 			var snap string
 			if needSnapshot {
 				if isXclip {
@@ -585,7 +590,7 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 						return "", 0, ErrClipboardRichContentPreserved
 					}
 				}
-				snap = readCur()
+				snap = curStr
 			}
 			if err := writeCmdStdin(copyBin, text, copyArgs...); err != nil {
 				return "", 0, err
@@ -606,6 +611,11 @@ func (b *linuxBackend) PasteText(ctx context.Context, text string) error {
 		case <-time.After(PasteRestoreDelay):
 		}
 		_ = b.clipLease.CompleteRestore(gen, tok, func(expected uint64, orig string) error {
+			if isXclip {
+				if targetsOut, err := readCmdStdout("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"); err == nil && hasNonTextMIME(targetsOut) {
+					return nil
+				}
+			}
 			if hashTextToken(readCur()) == expected {
 				return writeCmdStdin(copyBin, orig, copyArgs...)
 			}

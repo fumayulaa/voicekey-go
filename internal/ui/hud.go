@@ -20,35 +20,42 @@ const (
 )
 
 var (
-	waveCyan    = s.Hex("#22c3ff")
-	waveViolet  = s.Hex("#7b5cff")
-	waveMagenta = s.Hex("#ff3d8b")
-	hudBgColor  = s.Hex("#11131a")
-	hudBorder   = s.Hex("#2b3042")
-	hudTextMain = s.Hex("#f4f6fb")
-	hudTextMute = s.Hex("#98a2b3")
-	hudErrColor = s.Hex("#ff5c72")
+	waveCyan     = s.Hex("#22c3ff")
+	waveViolet   = s.Hex("#7b5cff")
+	waveMagenta  = s.Hex("#ff3d8b")
+	hudBgColor   = s.Hex("#11131a")
+	hudBorder    = s.Hex("#2b3042")
+	hudTextMain  = s.Hex("#f4f6fb")
+	hudTextMute  = s.Hex("#98a2b3")
+	hudErrColor  = s.Hex("#ff5c72")
+	hudWarnColor = s.Hex("#ffb547")
+	hudBtnBg     = s.Hex("#273252")
+	hudBtnMuted  = s.Hex("#1d2130")
 )
 
 // HudState holds reactive signals driving the floating HUD pill.
 type HudState struct {
-	Recording *ui.Signal[bool]
-	Level     *ui.Signal[float32]
-	Text      *ui.Signal[string]
-	Err       *ui.Signal[string]
-	Mode      *ui.Signal[string]
-	Phase     *ui.Signal[float64]
+	Recording        *ui.Signal[bool]
+	PendingConfirm   *ui.Signal[bool]
+	Level            *ui.Signal[float32]
+	Text             *ui.Signal[string]
+	Err              *ui.Signal[string]
+	Mode             *ui.Signal[string]
+	Phase            *ui.Signal[float64]
+	OnConfirmPending func()
+	OnDismissPending func()
 }
 
 // NewHudState initializes HUD signals with idle defaults.
 func NewHudState() *HudState {
 	return &HudState{
-		Recording: ui.NewSignal(false),
-		Level:     ui.NewSignal[float32](0),
-		Text:      ui.NewSignal(""),
-		Err:       ui.NewSignal(""),
-		Mode:      ui.NewSignal("idle"),
-		Phase:     ui.NewSignal[float64](0),
+		Recording:      ui.NewSignal(false),
+		PendingConfirm: ui.NewSignal(false),
+		Level:          ui.NewSignal[float32](0),
+		Text:           ui.NewSignal(""),
+		Err:            ui.NewSignal(""),
+		Mode:           ui.NewSignal("idle"),
+		Phase:          ui.NewSignal[float64](0),
 	}
 }
 
@@ -56,6 +63,7 @@ func NewHudState() *HudState {
 func (st *HudState) Apply(snap controller.HudSnapshot) {
 	st.Mode.Set(snap.Mode.String())
 	st.Recording.Set(snap.Recording)
+	st.PendingConfirm.Set(snap.PendingConfirm)
 	st.Level.Set(snap.Level)
 	if snap.Text != "" || !snap.Recording {
 		st.Text.Set(snap.Text)
@@ -84,7 +92,8 @@ func HudWindowOptions() mygo.WindowOptions {
 }
 
 // HudView renders the 680x120 pill with a custom 60fps 3-wave gradient Painter
-// (#22c3ff -> #7b5cff -> #ff3d8b) and live streaming transcript preview.
+// (#22c3ff -> #7b5cff -> #ff3d8b), live streaming transcript preview, and
+// non-activating click/keyboard confirmation controls when focus changed mid-stream.
 // All signal reads inside Draw strictly use .Peek() (zero reactive .Get()).
 func HudView(state *HudState) func() {
 	grad := ui.LinearGradient{
@@ -97,6 +106,17 @@ func HudView(state *HudState) func() {
 	}
 
 	return func() {
+		ui.Shortcut(0, ui.KeyEnter, func() {
+			if state.PendingConfirm.Peek() && state.OnConfirmPending != nil {
+				state.OnConfirmPending()
+			}
+		})
+		ui.Shortcut(0, ui.KeyEscape, func() {
+			if state.PendingConfirm.Peek() && state.OnDismissPending != nil {
+				state.OnDismissPending()
+			}
+		})
+
 		ui.Box().
 			Style(s.Of(
 				s.Width(s.Fill),
@@ -156,37 +176,99 @@ func HudView(state *HudState) func() {
 								}
 							})
 
-						// Right: live streaming transcript preview + status/error badge.
+						// Right: live streaming transcript preview + status/error badge + pending actions.
 						ui.Column().
 							Style(s.Of(s.Grow(1), s.Gap(6))).
 							Children(func() {
 								ui.Row().
-									Style(s.Of(s.Gap(8), s.Align(s.Center))).
+									Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).
 									Children(func() {
-										ui.Text(func() string {
-											if state.Err.Get() != "" {
-												return "识别异常"
-											}
-											if state.Recording.Get() {
-												return "正在聆听..."
-											}
-											return "识别中"
-										}).Style(s.Of(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(hudTextMute)))
+										ui.Row().
+											Style(s.Of(s.Gap(8), s.Align(s.Center))).
+											Children(func() {
+												ui.Text(func() string {
+													if state.PendingConfirm.Get() {
+														if errStr := state.Err.Get(); errStr != "" {
+															return errStr
+														}
+														return controller.FocusChangedWarning
+													}
+													if state.Err.Get() != "" {
+														return "识别异常"
+													}
+													if state.Recording.Get() {
+														return "正在聆听..."
+													}
+													return "识别中"
+												}).Style(s.Of(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(hudTextMute), s.SingleLine(true)))
 
-										ui.Box().
-											Style(s.Of(s.Width(8), s.Height(8), s.Radius(4))).
-											Draw(func(p *ui.Painter, r ui.Rect) {
-												c := waveCyan
-												if state.Err.Peek() != "" {
-													c = hudErrColor
-												} else if state.Recording.Peek() {
-													c = waveMagenta
-												}
-												p.Fill(r, c, 4)
+												ui.Box().
+													Style(s.Of(s.Width(8), s.Height(8), s.Radius(4))).
+													Draw(func(p *ui.Painter, r ui.Rect) {
+														c := waveCyan
+														if state.PendingConfirm.Peek() {
+															c = hudWarnColor
+														} else if state.Err.Peek() != "" {
+															c = hudErrColor
+														} else if state.Recording.Peek() {
+															c = waveMagenta
+														}
+														p.Fill(r, c, 4)
+													})
 											})
+
+										ui.Dynamic(func() {
+											if !state.PendingConfirm.Get() {
+												return
+											}
+											ui.Row().
+												Style(s.Of(s.Gap(8), s.Align(s.Center))).
+												Children(func() {
+													ui.Box().
+														Style(s.Of(
+															s.PaddingX(10),
+															s.PaddingY(4),
+															s.Radius(8),
+															s.Background(hudBtnBg),
+															s.BorderWidth(1),
+															s.BorderColor(waveCyan),
+														)).
+														OnClick(func() {
+															if state.OnConfirmPending != nil {
+																state.OnConfirmPending()
+															}
+														}).
+														Children(func() {
+															ui.Text("确认提交").Style(s.Of(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(hudTextMain)))
+														})
+
+													ui.Box().
+														Style(s.Of(
+															s.PaddingX(10),
+															s.PaddingY(4),
+															s.Radius(8),
+															s.Background(hudBtnMuted),
+															s.BorderWidth(1),
+															s.BorderColor(hudBorder),
+														)).
+														OnClick(func() {
+															if state.OnDismissPending != nil {
+																state.OnDismissPending()
+															}
+														}).
+														Children(func() {
+															ui.Text("丢弃").Style(s.Of(s.FontSize(11), s.TextColor(hudTextMute)))
+														})
+												})
+										})
 									})
 
 								ui.Text(func() string {
+									if state.PendingConfirm.Get() {
+										if txt := state.Text.Get(); txt != "" {
+											return txt
+										}
+									}
 									if errStr := state.Err.Get(); errStr != "" {
 										return errStr
 									}

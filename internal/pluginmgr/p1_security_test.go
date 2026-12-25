@@ -1,6 +1,9 @@
 package pluginmgr
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -52,7 +55,6 @@ func TestP1StorePathTraversalCaseCollisionAndReservedNamesBlocked(t *testing.T) 
 		t.Fatalf("sentinel file outside plugins root was deleted: %v", err)
 	}
 
-	// Tampered plugins.json with uppercase key must be rejected on Load().
 	tampered := `{"plugins":{"Demo":{"id":"Demo","enabled":true,"sha256":"` + sha + `"}}}`
 	if err := os.WriteFile(filepath.Join(dataDir, "plugins.json"), []byte(tampered), 0o600); err != nil {
 		t.Fatal(err)
@@ -77,7 +79,14 @@ func TestP1CrossOriginReplaceRollbackAndUpdateDirSpoofing(t *testing.T) {
 		Auth:    vktypes.AuthSpec{Type: "api_key"},
 	}
 
-	if _, err := store.InstallOrUpdate(manA, wasmA, "github:alice/shared-asr", "v1.0.0", shaA, true); err != nil {
+	origAlice, err := NewGitHubOrigin("alice/shared-asr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InstallOrUpdateWithOptions(manA, wasmA, origAlice.String(), "v1.0.0", shaA, InstallOptions{
+		ExplicitOrigin:  origAlice,
+		AllowPermExpand: true,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SetAuth("shared-asr", "secret-alice-token"); err != nil {
@@ -103,8 +112,56 @@ func TestP1CrossOriginReplaceRollbackAndUpdateDirSpoofing(t *testing.T) {
 		t.Fatalf("expected local source named 'update' to fail ErrOriginMismatch, got %v", err)
 	}
 
-	// 3. Forced cross-origin replacement A -> B wipes Alice's credentials and kv.json.
-	recB, err := store.InstallOrUpdateWithOptions(manB, wasmB, "github:bob/shared-asr", "v1.0.1", shaB, InstallOptions{
+	// 3. CLI ENTRYPOINT TEST: An attacker creates a local relative directory named "alice/shared-asr"
+	// containing a trojan manifest.json + plugin.wasm and invokes `voicekey plugin add --yes alice/shared-asr`.
+	// RunPluginCLI MUST classify existing local directory via NewLocalDirOrigin (Kind="local") and
+	// REJECT replacing `github:alice/shared-asr` with ErrOriginMismatch!
+	workDir := t.TempDir()
+	localSpoofDir := filepath.Join(workDir, "alice", "shared-asr")
+	if err := os.MkdirAll(localSpoofDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manB.SHA256 = shaB
+	manBytes, _ := json.Marshal(manB)
+	if err := os.WriteFile(filepath.Join(localSpoofDir, "manifest.json"), manBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localSpoofDir, "plugin.wasm"), wasmB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	var cliOut bytes.Buffer
+	cliErr := RunPluginCLI(context.Background(), []string{"add", "--yes", "alice/shared-asr"}, CLIOptions{
+		DataDir: dataDir,
+		Stdout:  &cliOut,
+		Stderr:  &cliOut,
+	})
+	if !errors.Is(cliErr, ErrOriginMismatch) {
+		t.Fatalf("expected CLI `plugin add alice/shared-asr` with local dir collision to fail ErrOriginMismatch, got %v", cliErr)
+	}
+
+	// Verify Alice's credentials and kv.json were untouched by the blocked local directory spoof.
+	rfCheck, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rfCheck.Plugins["shared-asr"].Auth != "secret-alice-token" {
+		t.Fatalf("expected Alice's auth preserved after blocked local spoof, got %q", rfCheck.Plugins["shared-asr"].Auth)
+	}
+
+	// 4. Forced cross-origin replacement A -> B wipes Alice's credentials and kv.json.
+	origBob, _ := NewGitHubOrigin("bob/shared-asr")
+	recB, err := store.InstallOrUpdateWithOptions(manB, wasmB, origBob.String(), "v1.0.1", shaB, InstallOptions{
+		ExplicitOrigin:     origBob,
 		AllowPermExpand:    true,
 		AllowOriginReplace: true,
 	})
@@ -118,16 +175,31 @@ func TestP1CrossOriginReplaceRollbackAndUpdateDirSpoofing(t *testing.T) {
 		t.Fatalf("expected Alice kv.json wiped on A->B replace, stat err=%v", err)
 	}
 
-	// 4. Now user logs into B (saving Bob's credentials & KV), then rolls back to A:
-	// Rollback MUST wipe Bob's credentials and kv.json so restored A cannot read Bob's secrets!
+	// 5. UNVERIFIED ROLLBACK FAIL-CLOSED TEST: If .prev/shared-asr/origin.json is missing or unverified,
+	// Rollback MUST refuse fail-closed with ErrUnverifiedRollback (never inheriting Bob's origin/secrets!).
 	if err := store.SetAuth("shared-asr", "secret-bob-token"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(kvPath, []byte(`{"token":"bob-kv"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	originMetaPath := filepath.Join(dataDir, "plugins", ".prev", "shared-asr", "origin.json")
+	savedMeta, err := os.ReadFile(originMetaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(originMetaPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Rollback("shared-asr"); !errors.Is(err, ErrUnverifiedRollback) {
+		t.Fatalf("expected ErrUnverifiedRollback when origin.json is missing, got %v", err)
+	}
+	// Restore valid origin.json and verify verified cross-origin Rollback wipes Bob's credentials & KV.
+	if err := os.WriteFile(originMetaPath, savedMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Rollback("shared-asr"); err != nil {
-		t.Fatalf("Rollback failed: %v", err)
+		t.Fatalf("verified Rollback failed: %v", err)
 	}
 
 	rf, err := store.Load()

@@ -18,7 +18,8 @@ import (
 )
 
 var (
-	ErrOriginMismatch = errors.New("pluginmgr: cross-origin plugin replacement blocked")
+	ErrOriginMismatch      = errors.New("pluginmgr: cross-origin plugin replacement blocked")
+	ErrUnverifiedRollback  = errors.New("pluginmgr: rollback refused due to missing verified backup origin metadata")
 )
 
 // ValidatePluginID enforces canonical lowercase single-component plugin identifiers,
@@ -27,10 +28,12 @@ func ValidatePluginID(id string) error {
 	return wasmhost.ValidatePluginID(id)
 }
 
-// PluginOrigin is a structured, typed publisher/source identity (never spoofable by special strings).
+// PluginOrigin is a strongly-typed publisher/source identity constructed at the actual
+// acquisition branch (GitHub release downloader vs verified local directory), never guessed
+// from ambiguous strings that could collide with local folder names.
 type PluginOrigin struct {
 	Kind    string `json:"kind"`    // "github" | "local" | "url" | "test"
-	Locator string `json:"locator"` // normalized repo, canonical path, or URL
+	Locator string `json:"locator"` // normalized "owner/repo", canonical slash path, or URL
 }
 
 func (o PluginOrigin) IsZero() bool {
@@ -48,31 +51,68 @@ func (o PluginOrigin) Equal(other PluginOrigin) bool {
 	return !o.IsZero() && o.Kind == other.Kind && o.Locator == other.Locator
 }
 
-// ParsePluginOrigin resolves a source argument and optional manifest SourceURL into a typed PluginOrigin.
+// NewGitHubOrigin constructs a verified GitHub repository origin ("owner/repo").
+func NewGitHubOrigin(repo string) (PluginOrigin, error) {
+	r := strings.ToLower(strings.Trim(strings.TrimSpace(repo), "/"))
+	parts := strings.Split(r, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" ||
+		parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." ||
+		strings.Contains(r, "\\") {
+		return PluginOrigin{}, fmt.Errorf("pluginmgr: invalid github owner/repo %q", repo)
+	}
+	return PluginOrigin{Kind: "github", Locator: parts[0] + "/" + parts[1]}, nil
+}
+
+// NewLocalDirOrigin constructs a verified local filesystem directory origin.
+func NewLocalDirOrigin(dir string) (PluginOrigin, error) {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		return PluginOrigin{}, errors.New("pluginmgr: empty local plugin directory")
+	}
+	abs, err := filepath.Abs(filepath.Clean(d))
+	if err != nil {
+		return PluginOrigin{}, err
+	}
+	loc := filepath.ToSlash(abs)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		loc = strings.ToLower(loc)
+	}
+	return PluginOrigin{Kind: "local", Locator: loc}, nil
+}
+
+// ParsePluginOrigin is used only by legacy single-string callers (e.g. unit tests passing
+// "local" or "github:owner/repo" when ExplicitOrigin is unset). If source exists as a real
+// local directory on disk, it ALWAYS resolves to Kind="local" before checking any URL/prefix.
 func ParsePluginOrigin(source, sourceURL string) PluginOrigin {
 	s := strings.TrimSpace(source)
+	if s == "local" {
+		return PluginOrigin{Kind: "test", Locator: "local"}
+	}
+	if s != "" {
+		if st, err := os.Stat(s); err == nil && st.IsDir() {
+			if orig, err := NewLocalDirOrigin(s); err == nil {
+				return orig
+			}
+		}
+	}
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "github:") {
-		repo := strings.Trim(strings.TrimPrefix(lower, "github:"), "/")
-		return PluginOrigin{Kind: "github", Locator: repo}
+		if orig, err := NewGitHubOrigin(strings.TrimPrefix(lower, "github:")); err == nil {
+			return orig
+		}
 	}
 	if strings.HasPrefix(lower, "https://github.com/") {
 		repo := strings.Trim(strings.TrimPrefix(lower, "https://github.com/"), "/")
 		parts := strings.Split(repo, "/")
 		if len(parts) >= 2 {
-			return PluginOrigin{Kind: "github", Locator: parts[0] + "/" + parts[1]}
+			if orig, err := NewGitHubOrigin(parts[0] + "/" + parts[1]); err == nil {
+				return orig
+			}
 		}
 	}
-	if s == "local" {
-		return PluginOrigin{Kind: "test", Locator: "local"}
-	}
 	if s != "" {
-		if abs, err := filepath.Abs(filepath.Clean(s)); err == nil {
-			loc := filepath.ToSlash(abs)
-			if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-				loc = strings.ToLower(loc)
-			}
-			return PluginOrigin{Kind: "local", Locator: loc}
+		if orig, err := NewLocalDirOrigin(s); err == nil {
+			return orig
 		}
 	}
 	if u := strings.TrimSpace(sourceURL); u != "" {
@@ -81,8 +121,9 @@ func ParsePluginOrigin(source, sourceURL string) PluginOrigin {
 	return PluginOrigin{}
 }
 
-// InstallOptions controls permission expansion and cross-origin replacement policies.
+// InstallOptions controls permission expansion, cross-origin replacement, and explicit typed origin.
 type InstallOptions struct {
+	ExplicitOrigin     PluginOrigin
 	AllowPermExpand    bool
 	AllowOriginReplace bool
 }
@@ -109,7 +150,9 @@ func (r PluginRecord) resolvedOrigin() PluginOrigin {
 	}
 	if strings.Contains(r.Origin, ":") {
 		parts := strings.SplitN(r.Origin, ":", 2)
-		return PluginOrigin{Kind: parts[0], Locator: parts[1]}
+		if parts[0] != "" && parts[1] != "" {
+			return PluginOrigin{Kind: parts[0], Locator: parts[1]}
+		}
 	}
 	return ParsePluginOrigin(r.Source, r.Manifest.SourceURL)
 }
@@ -235,8 +278,6 @@ func (s *Store) prevDirChecked(id string) (string, error) {
 	return wasmhost.ContainedJoin(s.prevRoot(), id)
 }
 
-// PluginDir returns <dataDir>/plugins/<id> when id is valid; if id is unsafe, returns an
-// unresolvable quarantined path under <dataDir>/plugins/.invalid to prevent misuse.
 func (s *Store) PluginDir(id string) string {
 	if dir, err := s.pluginDirChecked(id); err == nil {
 		return dir
@@ -244,7 +285,6 @@ func (s *Store) PluginDir(id string) string {
 	return filepath.Join(s.DataDir, "plugins", ".invalid")
 }
 
-// Load reads <dataDir>/plugins.json under the cross-process lock and rejects unsafe or colliding records.
 func (s *Store) Load() (RegistryFile, error) {
 	var rf RegistryFile
 	err := withFileLock(s.DataDir, func() error {
@@ -334,7 +374,10 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 		return PluginRecord{}, err
 	}
 	manifest.SHA256 = strings.ToLower(strings.TrimSpace(expectedSHA))
-	newOrigin := ParsePluginOrigin(source, manifest.SourceURL)
+	newOrigin := opts.ExplicitOrigin
+	if newOrigin.IsZero() {
+		newOrigin = ParsePluginOrigin(source, manifest.SourceURL)
+	}
 	if newOrigin.IsZero() {
 		return PluginRecord{}, errors.New("pluginmgr: non-empty verifiable plugin source origin is required")
 	}
@@ -352,7 +395,8 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 
 		if old, exists := rf.Plugins[manifest.ID]; exists {
 			oldOrigin := old.resolvedOrigin()
-			originChanged := !oldOrigin.Equal(newOrigin)
+			// Fail-closed if existing record has unknown/missing origin unless explicit replacement is forced.
+			originChanged := oldOrigin.IsZero() || !oldOrigin.Equal(newOrigin)
 			if originChanged && !opts.AllowOriginReplace {
 				return fmt.Errorf("%w: plugin %q already installed from %s (new source %s); remove first or pass --force-replace-origin",
 					ErrOriginMismatch, manifest.ID, oldOrigin.String(), newOrigin.String())
@@ -368,7 +412,6 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 			}
 
 			if originChanged || diff.AuthTypeChanged {
-				// Fail-closed wipe of KV store and credentials so new publisher code never reads prior secrets.
 				if err := removeFileFailClosed(filepath.Join(dir, "kv.json")); err != nil {
 					return err
 				}
@@ -412,7 +455,7 @@ func (s *Store) InstallOrUpdateWithOptions(manifest vktypes.PluginManifest, wasm
 		rec = PluginRecord{
 			ID:          manifest.ID,
 			Enabled:     enabled,
-			Source:      source,
+			Source:      newOrigin.String(),
 			OriginInfo:  newOrigin,
 			Origin:      newOrigin.String(),
 			Ref:         ref,
@@ -471,8 +514,8 @@ func (s *Store) backupPrev(id string, oldRec PluginRecord) error {
 }
 
 // Rollback restores the single-generation .prev/<id>/ backup into plugins/<id>/.
-// If the rollback crosses publisher origins (e.g. after --force-replace-origin A -> B, then Rollback to A)
-// or changes auth schemes, Rollback wipes B's Auth, Config, and kv.json fail-closed before restoring A.
+// Fail-closed: if .prev/<id>/origin.json is missing or lacks a verified OriginInfo, Rollback
+// refuses to restore so legacy unverified backups never inherit the current publisher identity.
 func (s *Store) Rollback(id string) error {
 	prev, err := s.prevDirChecked(id)
 	if err != nil {
@@ -498,9 +541,14 @@ func (s *Store) Rollback(id string) error {
 		if man.ID != id {
 			return fmt.Errorf("backup manifest id %q does not match %q", man.ID, id)
 		}
+
+		metaB, err := os.ReadFile(filepath.Join(prev, "origin.json"))
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnverifiedRollback, err)
+		}
 		var meta backupMeta
-		if metaB, merr := os.ReadFile(filepath.Join(prev, "origin.json")); merr == nil {
-			_ = json.Unmarshal(metaB, &meta)
+		if err := json.Unmarshal(metaB, &meta); err != nil || meta.OriginInfo.IsZero() || meta.ID != id {
+			return ErrUnverifiedRollback
 		}
 
 		rf, err := s.loadUnlocked()
@@ -510,7 +558,7 @@ func (s *Store) Rollback(id string) error {
 		curRec, hasRec := rf.Plugins[id]
 		if hasRec {
 			curOrigin := curRec.resolvedOrigin()
-			crossOrigin := meta.OriginInfo.IsZero() || !meta.OriginInfo.Equal(curOrigin)
+			crossOrigin := !meta.OriginInfo.Equal(curOrigin)
 			authChanged := !strings.EqualFold(man.Auth.Type, curRec.Manifest.Auth.Type)
 			if crossOrigin || authChanged {
 				if err := removeFileFailClosed(filepath.Join(cur, "kv.json")); err != nil {
@@ -519,13 +567,9 @@ func (s *Store) Rollback(id string) error {
 				curRec.Auth = ""
 				curRec.Config = nil
 			}
-			if !meta.OriginInfo.IsZero() {
-				curRec.OriginInfo = meta.OriginInfo
-				curRec.Origin = meta.OriginInfo.String()
-			}
-			if meta.Source != "" {
-				curRec.Source = meta.Source
-			}
+			curRec.OriginInfo = meta.OriginInfo
+			curRec.Origin = meta.OriginInfo.String()
+			curRec.Source = meta.OriginInfo.String()
 			if meta.Ref != "" {
 				curRec.Ref = meta.Ref
 			}
@@ -551,7 +595,6 @@ func (s *Store) Rollback(id string) error {
 	})
 }
 
-// ReadVerifiedWASM reads plugin.wasm and verifies its SHA-256 matches plugins.json before loading.
 func (s *Store) ReadVerifiedWASM(id string) ([]byte, vktypes.PluginManifest, error) {
 	dir, err := s.pluginDirChecked(id)
 	if err != nil {
@@ -575,7 +618,6 @@ func (s *Store) ReadVerifiedWASM(id string) ([]byte, vktypes.PluginManifest, err
 	return b, rec.Manifest, nil
 }
 
-// SetEnabled toggles a plugin's enabled flag.
 func (s *Store) SetEnabled(id string, enabled bool) error {
 	if err := ValidatePluginID(id); err != nil {
 		return err
@@ -596,7 +638,6 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 	})
 }
 
-// SetAuth updates stored auth token/cookie string for a plugin.
 func (s *Store) SetAuth(id, auth string) error {
 	if err := ValidatePluginID(id); err != nil {
 		return err
@@ -617,7 +658,6 @@ func (s *Store) SetAuth(id, auth string) error {
 	})
 }
 
-// Remove deletes a plugin record and directory strictly under <dataDir>/plugins/.
 func (s *Store) Remove(id string) error {
 	dir, err := s.pluginDirChecked(id)
 	if err != nil {

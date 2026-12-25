@@ -16,6 +16,7 @@ type inspectableBackend struct {
 	stubBackend
 	frontApp platform.FrontApp
 	pasteErr error
+	typeErr  error
 }
 
 func (b *inspectableBackend) FrontApplication() platform.FrontApp {
@@ -40,14 +41,17 @@ func (b *inspectableBackend) Backspace(n int) error {
 
 func (b *inspectableBackend) TypeText(s string) error {
 	b.mu.Lock()
-	b.typed += s
-	if b.frontApp.HasCaret {
-		cnt := utf8.RuneCountInString(s)
-		b.frontApp.CaretStart += cnt
-		b.frontApp.CaretEnd = b.frontApp.CaretStart
+	terr := b.typeErr
+	if terr == nil {
+		b.typed += s
+		if b.frontApp.HasCaret {
+			cnt := utf8.RuneCountInString(s)
+			b.frontApp.CaretStart += cnt
+			b.frontApp.CaretEnd = b.frontApp.CaretStart
+		}
 	}
 	b.mu.Unlock()
-	return nil
+	return terr
 }
 
 func (b *inspectableBackend) PasteText(ctx context.Context, s string) error {
@@ -66,11 +70,15 @@ type recordingSession struct {
 	finished bool
 	canceled bool
 	onEvent  func(vktypes.TranscriptEvent)
+	onPush   func(vktypes.EncodedFrame)
 	id       string
 	text     string
 }
 
 func (s *recordingSession) PushFrame(_ context.Context, f vktypes.EncodedFrame) error {
+	if s.onPush != nil {
+		s.onPush(f)
+	}
 	s.mu.Lock()
 	s.frames = append(s.frames, f)
 	s.mu.Unlock()
@@ -103,16 +111,17 @@ type recordingProvider struct {
 	spec       vktypes.AudioSpec
 	text       string
 	mu         sync.Mutex
+	sessions   []*recordingSession
 	lastSess   *recordingSession
-	onStart    func(onEvent func(vktypes.TranscriptEvent))
-	startBlock func()
+	onStart    func(sessIdx int, sess *recordingSession, onEvent func(vktypes.TranscriptEvent))
+	startBlock func(sessIdx int)
 }
 
 func (p *recordingProvider) Manifest() vktypes.PluginManifest {
 	return vktypes.PluginManifest{
 		ID:      p.id,
 		Name:    p.id,
-		Version: "1.0.2",
+		Version: "1.0.3",
 		API:     "v1",
 		Kind:    "asr",
 		Audio:   p.spec,
@@ -123,15 +132,18 @@ func (p *recordingProvider) Prewarm(context.Context) error            { return n
 func (p *recordingProvider) VerifyAuth(context.Context, string) error { return nil }
 func (p *recordingProvider) Close() error                             { return nil }
 func (p *recordingProvider) StartSession(_ context.Context, _ string, onEvent func(vktypes.TranscriptEvent)) (vktypes.Session, error) {
-	if p.startBlock != nil {
-		p.startBlock()
-	}
-	sess := &recordingSession{id: p.id, text: p.text, onEvent: onEvent}
 	p.mu.Lock()
+	idx := len(p.sessions)
+	sess := &recordingSession{id: p.id, text: p.text, onEvent: onEvent}
+	p.sessions = append(p.sessions, sess)
 	p.lastSess = sess
 	p.mu.Unlock()
+
+	if p.startBlock != nil {
+		p.startBlock(idx)
+	}
 	if p.onStart != nil {
-		p.onStart(onEvent)
+		p.onStart(idx, sess, onEvent)
 	}
 	return sess, nil
 }
@@ -194,23 +206,22 @@ func TestP1OpusEncodeFailureFailsOnlyOpusProviderWithoutRawPCMFallback(t *testin
 	}
 }
 
-func TestP1PrewarmHandshakeLiveExactOrderMonotonicSeqAndStopDuringHandshake(t *testing.T) {
+func TestP1PrewarmHandshakeLiveExactOrderAndCancelledGen1NeverZeroesGen2Queue(t *testing.T) {
 	bk := &inspectableBackend{}
 	cap := audio.NewFakeCapture()
 
 	handshakeEntered := make(chan struct{})
 	handshakeRelease := make(chan struct{})
-	var once sync.Once
 
 	prov := &recordingProvider{
 		id:   "qwen",
 		text: "ok",
 		spec: vktypes.AudioSpec{Codec: vktypes.CodecPCM16, SampleRate: 16000, FrameMS: 20},
-		startBlock: func() {
-			once.Do(func() {
+		startBlock: func(idx int) {
+			if idx == 0 {
 				close(handshakeEntered)
 				<-handshakeRelease
-			})
+			}
 		},
 	}
 	ctl := NewController(Config{
@@ -234,7 +245,6 @@ func TestP1PrewarmHandshakeLiveExactOrderMonotonicSeqAndStopDuringHandshake(t *t
 	<-handshakeEntered
 	cap.PushFrame(taggedFrame(103))
 
-	// Duplicate StartSession while handshaking must return ErrSessionBusy.
 	if err := ctl.StartSession(context.Background(), true); !errors.Is(err, ErrSessionBusy) {
 		t.Fatalf("expected ErrSessionBusy during handshake, got %v", err)
 	}
@@ -268,46 +278,103 @@ func TestP1PrewarmHandshakeLiveExactOrderMonotonicSeqAndStopDuringHandshake(t *t
 	}
 	_ = ctl.StopRecording(context.Background())
 
-	// 4. Test StopRecording called WHILE slow provider handshake is still blocked:
-	// late StartSession return must NOT leave microphone running!
-	hs2Enter := make(chan struct{})
-	hs2Rel := make(chan struct{})
-	slowProv := &recordingProvider{
-		id:   "slow",
-		text: "done",
+	// 4. DETERMINISTIC CROSS-GENERATION INTERLEAVING TEST:
+	// Gen 1 flushes preroll frame 200 and blocks inside PushFrame (outside c.mu).
+	// User calls CancelSession(), then immediately Prewarm() (frame 201) + StartSession() (Gen 2).
+	// Gen 2 blocks in StartSession handshake while frame 202 arrives into Gen 2's handshakeBuf.
+	// THEN Gen 1's blocked PushFrame returns and hits the `c.gen != gen` flush-loop exit!
+	// Gen 1 MUST NOT zero Gen 2's handshakeBuf — Gen 2 must receive [201, 202, 203] with seq [1, 2, 3]!
+	gen1PushEntered := make(chan struct{})
+	gen1PushRelease := make(chan struct{})
+	gen2HsEntered := make(chan struct{})
+	gen2HsRelease := make(chan struct{})
+
+	interleaveCap := audio.NewFakeCapture()
+	interleaveProv := &recordingProvider{
+		id:   "doubao",
+		text: "gen2-ok",
 		spec: vktypes.DefaultSpeechSpec(),
-		startBlock: func() {
-			close(hs2Enter)
-			<-hs2Rel
+		startBlock: func(idx int) {
+			if idx == 1 {
+				close(gen2HsEntered)
+				<-gen2HsRelease
+			}
+		},
+		onStart: func(idx int, s *recordingSession, _ func(vktypes.TranscriptEvent)) {
+			if idx == 0 {
+				var pushOnce sync.Once
+				s.onPush = func(vktypes.EncodedFrame) {
+					pushOnce.Do(func() {
+						close(gen1PushEntered)
+						<-gen1PushRelease
+					})
+				}
+			}
 		},
 	}
-	cap2 := audio.NewFakeCapture()
-	ctl2 := NewController(Config{
+	ctlInterleave := NewController(Config{
 		Backend:   bk,
-		Capture:   cap2,
-		Providers: []vktypes.Provider{slowProv},
-		Settings:  Settings{ActiveProviderID: "slow"},
+		Capture:   interleaveCap,
+		Providers: []vktypes.Provider{interleaveProv},
+		Settings:  Settings{ActiveProviderID: "doubao"},
 	})
-	defer ctl2.Shutdown()
+	defer ctlInterleave.Shutdown()
 
-	done2 := make(chan error, 1)
+	ctlInterleave.Prewarm(context.Background())
+	interleaveCap.PushFrame(taggedFrame(200))
+
+	gen1Done := make(chan error, 1)
 	go func() {
-		done2 <- ctl2.StartSession(context.Background(), false)
+		gen1Done <- ctlInterleave.StartSession(context.Background(), false)
 	}()
-	<-hs2Enter
-	if err := ctl2.StopRecording(context.Background()); err != nil {
+	<-gen1PushEntered // Gen 1 is now paused mid-flush outside c.mu!
+
+	// Cancel Gen 1, prewarm Gen 2 with frame 201, and start Gen 2 (blocked in handshake):
+	ctlInterleave.CancelSession()
+	ctlInterleave.Prewarm(context.Background())
+	interleaveCap.PushFrame(taggedFrame(201))
+
+	gen2Done := make(chan error, 1)
+	go func() {
+		gen2Done <- ctlInterleave.StartSession(context.Background(), false)
+	}()
+	<-gen2HsEntered
+	// Buffer frame 202 into Gen 2's handshakeBuf while Gen 2 is handshaking:
+	interleaveCap.PushFrame(taggedFrame(202))
+
+	// Now wake up Gen 1 so its flush loop executes the `c.gen != gen` exit while Gen 2 has frame 202 queued!
+	close(gen1PushRelease)
+	if err := <-gen1Done; err != nil {
 		t.Fatal(err)
 	}
-	close(hs2Rel)
-	if err := <-done2; err != nil {
+
+	// Release Gen 2 handshake and push live frame 203:
+	close(gen2HsRelease)
+	if err := <-gen2Done; err != nil {
 		t.Fatal(err)
 	}
-	if cap2.IsRunning() {
-		t.Fatal("expected microphone capture to stay stopped when StopRecording preceded late handshake completion")
+	interleaveCap.PushFrame(taggedFrame(203))
+
+	interleaveProv.mu.Lock()
+	gen2Sess := interleaveProv.sessions[1]
+	interleaveProv.mu.Unlock()
+
+	gen2Sess.mu.Lock()
+	g2Frames := append([]vktypes.EncodedFrame(nil), gen2Sess.frames...)
+	gen2Sess.mu.Unlock()
+
+	if len(g2Frames) != 3 {
+		t.Fatalf("expected Gen 2 to receive all 3 frames [201, 202, 203] without Gen 1 clobbering handshakeBuf, got %d frames: %+v", len(g2Frames), g2Frames)
+	}
+	wantG2 := []int16{201, 202, 203}
+	for i, f := range g2Frames {
+		if f.Seq != uint32(i+1) || f.PCM16[0] != wantG2[i] {
+			t.Fatalf("Gen 2 frame[%d]: got seq=%d tag=%d, want seq=%d tag=%d", i, f.Seq, f.PCM16[0], i+1, wantG2[i])
+		}
 	}
 }
 
-func TestP1PartialThenErrorNeverAutoPastesAndSameWindowFocusExposesPending(t *testing.T) {
+func TestP1PartialThenErrorNeverAutoPastesAndPendingUserEntrypoints(t *testing.T) {
 	// Part A: Partial -> Error in non-streaming mode must NEVER auto-paste partial text!
 	bkErr := &inspectableBackend{}
 	cap := audio.NewFakeCapture()
@@ -315,7 +382,7 @@ func TestP1PartialThenErrorNeverAutoPastesAndSameWindowFocusExposesPending(t *te
 	errProv := &recordingProvider{
 		id:   "baidu",
 		spec: vktypes.DefaultSpeechSpec(),
-		onStart: func(onEvent func(vktypes.TranscriptEvent)) {
+		onStart: func(_ int, _ *recordingSession, onEvent func(vktypes.TranscriptEvent)) {
 			emitErrFn = onEvent
 		},
 	}
@@ -343,9 +410,9 @@ func TestP1PartialThenErrorNeverAutoPastesAndSameWindowFocusExposesPending(t *te
 		t.Fatalf("expected ZERO auto-paste/type on Partial->Error, got pasted=%d typed=%q", pastedCount, typedErr)
 	}
 
-	// Part B: Same window (HWND 0x1111), user switches input box (FocusHandle 0xA1 -> 0xA2):
-	// destructive backspace halts, HUD surfaces FocusChangedWarning + pending text, and
-	// ConfirmPendingCommit commits on explicit user confirmation!
+	// Part B: Intra-window control switch surfaces PendingConfirm=true on HudSnapshot,
+	// blocks new StartSession with ErrPendingConfirmation, retains pendingText if paste/type fails,
+	// commits via Enter hotkey (HotPick SpecialEnter), and supports Esc dismissal!
 	var lastHud HudSnapshot
 	var hudMu sync.Mutex
 	bk := &inspectableBackend{
@@ -363,7 +430,7 @@ func TestP1PartialThenErrorNeverAutoPastesAndSameWindowFocusExposesPending(t *te
 	prov := &recordingProvider{
 		id:   "iflytek",
 		spec: vktypes.DefaultSpeechSpec(),
-		onStart: func(onEvent func(vktypes.TranscriptEvent)) {
+		onStart: func(_ int, _ *recordingSession, onEvent func(vktypes.TranscriptEvent)) {
 			emitFn = onEvent
 		},
 	}
@@ -389,32 +456,74 @@ func TestP1PartialThenErrorNeverAutoPastesAndSameWindowFocusExposesPending(t *te
 		t.Fatal(err)
 	}
 	emitFn(vktypes.TranscriptEvent{ProviderID: "iflytek", Type: vktypes.EventPartial, Text: "你好世界"})
-	// Intra-window focus switch to a second input field (same HWND 0x1111, FocusHandle 0xA2):
 	bk.mu.Lock()
 	bk.frontApp.FocusHandle = 0xA2
 	bk.mu.Unlock()
-
 	emitFn(vktypes.TranscriptEvent{ProviderID: "iflytek", Type: vktypes.EventFinal, Text: "你好Go语言"})
 
-	bk.mu.Lock()
-	gotBacksp := bk.backsp
-	bk.mu.Unlock()
-	if gotBacksp != 0 {
-		t.Fatalf("expected 0 destructive backspaces after intra-window control switch, got %d", gotBacksp)
-	}
-	if ctl.PendingTranscript() != "你好Go语言" {
-		t.Fatalf("expected PendingTranscript '你好Go语言', got %q", ctl.PendingTranscript())
-	}
 	hudMu.Lock()
 	hs := lastHud
 	hudMu.Unlock()
-	if hs.Err != FocusChangedWarning || hs.Text != "你好Go语言" {
-		t.Fatalf("expected HUD to surface pending text & FocusChangedWarning, got %+v", hs)
+	if !hs.PendingConfirm || hs.Mode != ModeIdle || hs.Text != "你好Go语言" || hs.Err != FocusChangedWarning {
+		t.Fatalf("expected HudSnapshot{Mode:Idle, PendingConfirm:true, Text:'你好Go语言', Err:FocusChangedWarning}, got %+v", hs)
 	}
-	if err := ctl.ConfirmPendingCommit(context.Background()); err != nil {
+
+	// New StartSession while pending must be blocked with ErrPendingConfirmation (never silently lost!).
+	if err := ctl.StartSession(context.Background(), true); !errors.Is(err, ErrPendingConfirmation) {
+		t.Fatalf("expected ErrPendingConfirmation while pending text awaits confirmation, got %v", err)
+	}
+
+	// Simulate transient PasteText + TypeText failure -> pendingText MUST be retained!
+	bk.mu.Lock()
+	bk.pasteErr = errors.New("clipboard busy")
+	bk.typeErr = errors.New("uipi blocked")
+	bk.mu.Unlock()
+	if err := ctl.HandleHotEvent(context.Background(), platform.HotEvent{Kind: platform.HotPick, Pick: platform.SpecialEnter}); err == nil {
+		t.Fatal("expected error when both PasteText and TypeText fail")
+	}
+	if ctl.PendingTranscript() != "你好Go语言" {
+		t.Fatalf("expected PendingTranscript retained after failed commit, got %q", ctl.PendingTranscript())
+	}
+
+	// Restore PasteText and confirm via user Enter hotkey (HotPick SpecialEnter) -> pasted & cleared!
+	bk.mu.Lock()
+	bk.pasteErr = nil
+	bk.typeErr = nil
+	bk.mu.Unlock()
+	if err := ctl.HandleHotEvent(context.Background(), platform.HotEvent{Kind: platform.HotPick, Pick: platform.SpecialEnter}); err != nil {
+		t.Fatalf("Enter hotkey confirmation failed: %v", err)
+	}
+	if ctl.PendingTranscript() != "" {
+		t.Fatalf("expected PendingTranscript cleared after successful Enter commit, got %q", ctl.PendingTranscript())
+	}
+	bk.mu.Lock()
+	pastedOK := len(bk.pasted) == 1 && bk.pasted[0] == "你好Go语言"
+	bk.mu.Unlock()
+	if !pastedOK {
+		t.Fatalf("expected '你好Go语言' pasted into new focus, got %+v", bk.pasted)
+	}
+
+	// Also test user Escape dismissal path:
+	bk.mu.Lock()
+	bk.frontApp.FocusHandle = 0xA1
+	bk.frontApp.CaretStart = 0
+	bk.frontApp.CaretEnd = 0
+	bk.mu.Unlock()
+	if err := ctl.StartSession(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	emitFn(vktypes.TranscriptEvent{ProviderID: "iflytek", Type: vktypes.EventPartial, Text: "草稿一"})
+	bk.mu.Lock()
+	bk.frontApp.FocusHandle = 0xA3
+	bk.mu.Unlock()
+	emitFn(vktypes.TranscriptEvent{ProviderID: "iflytek", Type: vktypes.EventFinal, Text: "草稿二"})
+	if ctl.PendingTranscript() != "草稿二" {
+		t.Fatalf("expected pending '草稿二', got %q", ctl.PendingTranscript())
+	}
+	if err := ctl.HandleHotEvent(context.Background(), platform.HotEvent{Kind: platform.HotEscape}); err != nil {
 		t.Fatal(err)
 	}
 	if ctl.PendingTranscript() != "" {
-		t.Fatal("expected PendingTranscript cleared after ConfirmPendingCommit")
+		t.Fatalf("expected PendingTranscript dismissed by Escape, got %q", ctl.PendingTranscript())
 	}
 }

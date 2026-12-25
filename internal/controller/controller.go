@@ -21,6 +21,11 @@ import (
 // dictation/recognition session is already in progress.
 var ErrSessionBusy = errors.New("controller: session already active")
 
+// ErrPendingConfirmation is returned when StartSession or StartCompare is invoked while an
+// uninjected pending transcript (from a mid-stream focus/caret change) is awaiting user confirmation
+// or dismissal, preventing accidental overwrite of dictated text.
+var ErrPendingConfirmation = errors.New("controller: pending transcript awaiting user confirmation or dismissal")
+
 // FocusChangedWarning is surfaced on HudSnapshot.Err when streaming diff-rewrite halts
 // destructive backspaces due to a focus or caret change and waits for user confirmation.
 const FocusChangedWarning = "焦点或光标已变更，待确认提交"
@@ -50,6 +55,15 @@ const (
 type bufferedFrame struct {
 	pcm   []int16
 	level float32
+}
+
+// genAudioQueue isolates per-generation handshake frames and sequence numbering so a
+// cancelled older generation exiting its flush loop can never zero or corrupt a newer
+// generation's buffered frames.
+type genAudioQueue struct {
+	gen          uint64
+	handshakeBuf []bufferedFrame
+	seq          uint32
 }
 
 // OpusEncodeFunc encodes a mono PCM16 frame to Opus bytes and OPUS_GET_FINAL_RANGE.
@@ -132,11 +146,12 @@ type CandidateRow struct {
 
 // HudSnapshot is pushed to the floating HUD view.
 type HudSnapshot struct {
-	Mode      Mode
-	Recording bool
-	Level     float32
-	Text      string
-	Err       string
+	Mode           Mode
+	Recording      bool
+	PendingConfirm bool
+	Level          float32
+	Text           string
+	Err            string
 }
 
 // PickSnapshot is pushed to the Pick candidate panel view.
@@ -229,24 +244,23 @@ type Controller struct {
 	manualPicked bool
 	chimeGen     atomic.Uint64
 
-	preroll      *audio.PrerollRing
-	handshakeBuf []bufferedFrame
-	typer        *platform.Typer
-	pendingText  string
-	frontApp     platform.FrontApp
-	sessions     []sessionSlot
-	rows         []CandidateRow
-	selected     int
-	graceArm     bool
-	graceTok     uint64
-	pickTimer    *time.Timer
-	stopTimer    *time.Timer
-	hardTimer    *time.Timer
-	nowFn        func() time.Time
-	sleepFn      func(time.Duration)
-	frameSeq     uint32
-	sessionCt    context.Context
-	sessionCn    context.CancelFunc
+	preroll     *audio.PrerollRing
+	audioQ      *genAudioQueue
+	typer       *platform.Typer
+	pendingText string
+	frontApp    platform.FrontApp
+	sessions    []sessionSlot
+	rows        []CandidateRow
+	selected    int
+	graceArm    bool
+	graceTok    uint64
+	pickTimer   *time.Timer
+	stopTimer   *time.Timer
+	hardTimer   *time.Timer
+	nowFn       func() time.Time
+	sleepFn     func(time.Duration)
+	sessionCt   context.Context
+	sessionCn   context.CancelFunc
 }
 
 type sessionSlot struct {
@@ -377,19 +391,40 @@ func (c *Controller) PendingTranscript() string {
 }
 
 // ConfirmPendingCommit explicitly pastes/types the buffered PendingTranscript into the
-// currently focused window at the user's request and clears the pending state.
+// currently focused window at the user's request. If paste/type fails, pendingText is
+// retained fail-closed and surfaced on the HUD so dictated text is never lost.
 func (c *Controller) ConfirmPendingCommit(ctx context.Context) error {
 	c.mu.Lock()
 	txt := c.pendingText
-	c.pendingText = ""
 	backend := c.backend
 	c.mu.Unlock()
-	if txt == "" || backend == nil {
+	if txt == "" {
 		return nil
 	}
-	err := pasteOrTypeText(ctx, backend, txt)
+	if backend != nil {
+		if err := pasteOrTypeText(ctx, backend, txt); err != nil {
+			c.emitHud(0, txt, fmt.Sprintf("%s（提交失败: %v）", FocusChangedWarning, err))
+			return err
+		}
+	}
+	c.mu.Lock()
+	if c.pendingText == txt {
+		c.pendingText = ""
+	}
+	c.mu.Unlock()
 	c.emitHud(0, "", "")
-	return err
+	return nil
+}
+
+// DismissPendingCommit explicitly discards any uninjected PendingTranscript and hides the HUD.
+func (c *Controller) DismissPendingCommit() {
+	c.mu.Lock()
+	hadPending := c.pendingText != ""
+	c.pendingText = ""
+	c.mu.Unlock()
+	if hadPending {
+		c.emitHud(0, "", "")
+	}
 }
 
 // HandleHotEvent routes a hotkey event into the controller state machine.
@@ -413,6 +448,8 @@ func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) e
 	case platform.HotEscape:
 		if c.Mode() != ModeIdle {
 			c.CancelSession()
+		} else if c.PendingTranscript() != "" {
+			c.DismissPendingCommit()
 		}
 		return nil
 	case platform.HotPick:
@@ -423,7 +460,7 @@ func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) e
 }
 
 // onCaptureFrame is the single unified microphone callback used across PREWARM -> STARTING -> LIVE,
-// guaranteeing strict FIFO frame ordering and zero duplicate sequence numbers.
+// guaranteeing strict FIFO frame ordering, atomic preroll push/drain, and per-generation queue isolation.
 func (c *Controller) onCaptureFrame(pcm []int16, level float32) {
 	cp := make([]int16, len(pcm))
 	copy(cp, pcm)
@@ -431,11 +468,14 @@ func (c *Controller) onCaptureFrame(pcm []int16, level float32) {
 	c.mu.Lock()
 	switch c.phase {
 	case phasePrewarm:
-		c.mu.Unlock()
+		// Push strictly under c.mu so phasePrewarm -> phaseStarting Drain() is 100% atomic.
 		c.preroll.Push(cp)
+		c.mu.Unlock()
 		return
 	case phaseStarting:
-		c.handshakeBuf = append(c.handshakeBuf, bufferedFrame{pcm: cp, level: level})
+		if c.audioQ != nil {
+			c.audioQ.handshakeBuf = append(c.audioQ.handshakeBuf, bufferedFrame{pcm: cp, level: level})
+		}
 		c.mu.Unlock()
 		return
 	case phaseLive:
@@ -452,7 +492,7 @@ func (c *Controller) onCaptureFrame(pcm []int16, level float32) {
 // Prewarm starts buffering microphone audio into the 1s preroll ring and prewarms active providers.
 func (c *Controller) Prewarm(ctx context.Context) {
 	c.mu.Lock()
-	if c.recording || c.mode != ModeIdle || c.phase != phaseIdle {
+	if c.recording || c.mode != ModeIdle || c.phase != phaseIdle || c.pendingText != "" {
 		c.mu.Unlock()
 		return
 	}
@@ -478,6 +518,10 @@ func (c *Controller) StartSession(ctx context.Context, autoStop bool) error {
 		c.mu.Unlock()
 		return ErrSessionBusy
 	}
+	if c.pendingText != "" {
+		c.mu.Unlock()
+		return ErrPendingConfirmation
+	}
 	targets := c.selectProvidersLocked(false)
 	if len(targets) == 0 {
 		c.mu.Unlock()
@@ -496,6 +540,10 @@ func (c *Controller) StartCompare(ctx context.Context, providerIDs []string) err
 	if c.recording || c.mode != ModeIdle {
 		c.mu.Unlock()
 		return ErrSessionBusy
+	}
+	if c.pendingText != "" {
+		c.mu.Unlock()
+		return ErrPendingConfirmation
 	}
 	var targets []vktypes.Provider
 	for _, id := range providerIDs {
@@ -545,6 +593,9 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	c.cancelTimersLocked()
 	c.gen++
 	gen := c.gen
+	q := &genAudioQueue{gen: gen}
+	c.audioQ = q
+
 	c.jevToken++
 	c.jevState = JevIdle
 	c.manualPicked = false
@@ -561,15 +612,12 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	c.heardVoice = false
 	c.startedAt = now
 	c.lastVoice = now
-	c.frameSeq = 0
 	c.selected = 0
-	c.pendingText = ""
-	c.handshakeBuf = nil
 	c.rows = make([]CandidateRow, len(targets))
 	c.sessions = make([]sessionSlot, len(targets))
 
-	// Snapshot preroll frames atomically at transition into phaseStarting; any new frames
-	// arriving while providers handshake go into c.handshakeBuf after prerollFrames.
+	// Snapshot preroll frames atomically under c.mu at transition into phaseStarting;
+	// any subsequent frames go strictly into this generation's isolated q.handshakeBuf.
 	prerollFrames := c.preroll.Drain()
 
 	if c.backend != nil {
@@ -613,15 +661,12 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	capture := c.capture
 	c.mu.Unlock()
 
-	// Ensure capture is running (or bind its lifetime to sessCtx) while phase == phaseStarting,
-	// ONLY if StopRecording/CancelSession hasn't already been called.
 	if capture != nil {
 		c.mu.Lock()
 		canOpenCap := c.gen == gen && !c.stopPending && c.phase == phaseStarting
 		c.mu.Unlock()
 		if canOpenCap {
 			_ = capture.Start(sessCtx, c.onCaptureFrame)
-			// Double-check if StopRecording raced concurrently with capture.Start.
 			c.mu.Lock()
 			mustStopCap := c.gen != gen || c.stopPending
 			c.mu.Unlock()
@@ -639,6 +684,7 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 		})
 		c.mu.Lock()
 		if c.gen != gen {
+			q.handshakeBuf = nil
 			c.mu.Unlock()
 			if sess != nil {
 				_ = sess.Cancel()
@@ -664,33 +710,32 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	c.emitHud(0, "", "")
 	c.emitPick()
 
-	// Flush preroll frames followed by any handshake-buffered frames in strict FIFO order
-	// with a single monotonic sequence counter before flipping phaseStarting -> phaseLive.
+	// Flush preroll frames followed by this generation's q.handshakeBuf in strict FIFO order
+	// before flipping phaseStarting -> phaseLive. Never touch c.audioQ if superseded!
 	firstPass := true
 	for {
 		c.mu.Lock()
-		if c.gen != gen {
-			c.handshakeBuf = nil
+		if c.gen != gen || c.audioQ != q {
+			// Clear ONLY our own generation's local q, NEVER touching a newer generation's c.audioQ!
+			q.handshakeBuf = nil
 			c.mu.Unlock()
 			return nil
 		}
 		var batch []bufferedFrame
 		if firstPass && len(prerollFrames) > 0 {
-			batch = make([]bufferedFrame, 0, len(prerollFrames)+len(c.handshakeBuf))
+			batch = make([]bufferedFrame, 0, len(prerollFrames)+len(q.handshakeBuf))
 			for _, pf := range prerollFrames {
 				lvl, _ := audio.ComputeLevelDBFS(pf)
 				batch = append(batch, bufferedFrame{pcm: pf, level: lvl})
 			}
 		}
 		firstPass = false
-		if len(c.handshakeBuf) > 0 {
-			batch = append(batch, c.handshakeBuf...)
-			c.handshakeBuf = nil
+		if len(q.handshakeBuf) > 0 {
+			batch = append(batch, q.handshakeBuf...)
+			q.handshakeBuf = nil
 		}
 		if len(batch) == 0 {
 			if c.stopPending {
-				// User stopped recording while provider handshakes were still in flight:
-				// do NOT transition to phaseLive or restart microphone; finish sessions now.
 				c.phase = phaseStopping
 				slots := make([]sessionSlot, len(c.sessions))
 				copy(slots, c.sessions)
@@ -713,8 +758,8 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 		}
 		slots := make([]sessionSlot, len(c.sessions))
 		copy(slots, c.sessions)
-		startSeq := c.frameSeq
-		c.frameSeq += uint32(len(batch))
+		startSeq := q.seq
+		q.seq += uint32(len(batch))
 		c.mu.Unlock()
 
 		for idx, bf := range batch {
@@ -732,7 +777,7 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 
 func (c *Controller) dispatchLiveFrame(gen uint64, pcm []int16, level float32) {
 	c.mu.Lock()
-	if c.gen != gen || !c.recording || c.phase != phaseLive {
+	if c.gen != gen || !c.recording || c.phase != phaseLive || c.audioQ == nil || c.audioQ.gen != gen {
 		c.mu.Unlock()
 		return
 	}
@@ -741,8 +786,8 @@ func (c *Controller) dispatchLiveFrame(gen uint64, pcm []int16, level float32) {
 		c.heardVoice = true
 		c.lastVoice = now
 	}
-	c.frameSeq++
-	seq := c.frameSeq
+	c.audioQ.seq++
+	seq := c.audioQ.seq
 	ctx := c.sessionCt
 	slots := make([]sessionSlot, len(c.sessions))
 	copy(slots, c.sessions)
@@ -832,8 +877,7 @@ func pcm16ToBytes(pcm []int16) []byte {
 }
 
 // StopRecording ends capture, restores volume, finishes provider sessions, and
-// arms the 15s post-stop hard recognition timeout. If StartSession is still mid-handshake,
-// StopRecording sets stopPending so late handshakes never re-open the microphone.
+// arms the 15s post-stop hard recognition timeout.
 func (c *Controller) StopRecording(ctx context.Context) error {
 	c.mu.Lock()
 	if !c.recording {
@@ -1070,15 +1114,14 @@ func (c *Controller) onRowUpdated(gen uint64) {
 	c.emitCompare()
 
 	if mode == ModeSingle && allDone {
-		// Only auto-commit when the provider verified RowFinal with zero errors.
-		// Failed sessions with leftover partial text are NEVER auto-pasted into user apps.
 		if singleState == RowFinal && singleErr == "" {
 			if !streamTyping && singleText != "" && backend != nil {
 				_ = pasteOrTypeText(context.Background(), backend, singleText)
 			}
 			if pendingCommit != "" {
-				c.emitHud(0, pendingCommit, FocusChangedWarning)
+				// Transition to Idle FIRST so HudSnapshot carries Mode=ModeIdle, Recording=false, PendingConfirm=true.
 				c.finishToIdleKeepHud(gen)
+				c.emitHud(0, pendingCommit, FocusChangedWarning)
 				return
 			}
 		} else if singleErr != "" {
@@ -1157,9 +1200,22 @@ func (c *Controller) onHardTimeout(gen, tok uint64) {
 	c.finishToIdle(gen)
 }
 
-// HandlePickKey handles 1-9, Up, Down, Enter, and Escape while Pick mode is active.
+// HandlePickKey handles 1-9, Up, Down, Enter, and Escape while Pick mode is active,
+// and Enter (confirm) / Escape (dismiss) when a focus-changed pending transcript is awaiting confirmation.
 func (c *Controller) HandlePickKey(ctx context.Context, sp platform.Special) error {
 	c.mu.Lock()
+	if c.mode == ModeIdle && c.pendingText != "" {
+		c.mu.Unlock()
+		switch sp {
+		case platform.SpecialEnter:
+			return c.ConfirmPendingCommit(ctx)
+		case platform.SpecialEscape:
+			c.DismissPendingCommit()
+			return nil
+		default:
+			return nil
+		}
+	}
 	if c.mode != ModePick || len(c.rows) == 0 {
 		c.mu.Unlock()
 		return nil
@@ -1242,7 +1298,8 @@ func (c *Controller) CancelSession() {
 	c.phase = phaseIdle
 	c.mode = ModeIdle
 	c.pendingText = ""
-	c.handshakeBuf = nil
+	c.audioQ = nil
+	c.preroll.Drain()
 	c.cancelTimersLocked()
 	capture := c.capture
 	ducked := c.ducked
@@ -1257,7 +1314,6 @@ func (c *Controller) CancelSession() {
 	if wasActive && capture != nil {
 		_ = capture.Stop()
 	}
-	c.preroll.Drain()
 	if ducked && ducker != nil {
 		ducker.SetActive(false)
 	}
@@ -1292,7 +1348,7 @@ func (c *Controller) finishToIdleKeepHud(gen uint64) {
 	c.phase = phaseIdle
 	c.recording = false
 	c.stopPending = false
-	c.handshakeBuf = nil
+	c.audioQ = nil
 	if c.sessionCn != nil {
 		c.sessionCn()
 		c.sessionCn = nil
@@ -1324,12 +1380,17 @@ func (c *Controller) cancelTimersLocked() {
 func (c *Controller) emitHud(level float32, text, errMsg string) {
 	c.mu.Lock()
 	cb := c.callbacks.OnHud
+	pending := !c.recording && c.mode == ModeIdle && c.pendingText != ""
+	if pending && text == "" {
+		text = c.pendingText
+	}
 	snap := HudSnapshot{
-		Mode:      c.mode,
-		Recording: c.recording,
-		Level:     level,
-		Text:      text,
-		Err:       errMsg,
+		Mode:           c.mode,
+		Recording:      c.recording,
+		PendingConfirm: pending,
+		Level:          level,
+		Text:           text,
+		Err:            errMsg,
 	}
 	c.mu.Unlock()
 	if cb != nil {

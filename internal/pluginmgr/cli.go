@@ -59,7 +59,7 @@ func RunPluginCLI(ctx context.Context, args []string, opts CLIOptions) error {
 
 	switch sub {
 	case "add":
-		return cmdAdd(store, rest, opts.Stdout)
+		return cmdAdd(ctx, store, rest, opts)
 	case "login":
 		return cmdLogin(ctx, store, rest, opts)
 	case "list":
@@ -132,33 +132,57 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 	return append(flags, pos...)
 }
 
-func cmdAdd(store *Store, args []string, out io.Writer) error {
+func cmdAdd(ctx context.Context, store *Store, args []string, opts CLIOptions) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	sha := fs.String("sha256", "", "expected SHA-256 hex digest of plugin.wasm")
 	ref := fs.String("ref", "latest", "source ref or version")
 	_ = fs.Bool("yes", false, "confirm plugin network/memory permissions non-interactively")
 	_ = fs.Bool("pin", false, "pin installed plugin version")
+	forceGitHub := fs.Bool("github", false, "strictly acquire from GitHub Release (ignore any local directory with matching owner/repo name)")
 	forceOrigin := fs.Bool("force-replace-origin", false, "replace existing plugin from a different publisher and wipe old credentials")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"yes": true, "pin": true, "force-replace-origin": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{
+		"yes":                  true,
+		"pin":                  true,
+		"github":               true,
+		"force-replace-origin": true,
+	})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: voicekey plugin add <owner/repo|dir> [--ref <tag>] [--sha256 <hex>] [--yes] [--pin] [--force-replace-origin]")
+		return errors.New("usage: voicekey plugin add <owner/repo|dir> [--github] [--ref <tag>] [--sha256 <hex>] [--yes] [--pin] [--force-replace-origin]")
 	}
 	rawSource := fs.Arg(0)
-	originSource := rawSource
+	var explicitOrigin PluginOrigin
 	dir := rawSource
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		// Support owner/repo GitHub release download into a temp directory while keeping canonical publisher origin.
-		if strings.Count(rawSource, "/") == 1 && !strings.HasPrefix(rawSource, ".") {
-			originSource = "github:" + strings.ToLower(strings.TrimSpace(rawSource))
-			tmpDir, dlErr := downloadGitHubReleasePlugin(rawSource, *ref)
+	if !*forceGitHub {
+		if st, err := os.Stat(rawSource); err == nil && st.IsDir() {
+			orig, oerr := NewLocalDirOrigin(rawSource)
+			if oerr != nil {
+				return oerr
+			}
+			explicitOrigin = orig
+		}
+	}
+	if explicitOrigin.IsZero() {
+		if !strings.HasPrefix(rawSource, ".") && !filepath.IsAbs(rawSource) && strings.Count(rawSource, "/") == 1 {
+			orig, oerr := NewGitHubOrigin(rawSource)
+			if oerr != nil {
+				return oerr
+			}
+			mc := opts.Marketplace
+			if mc == nil {
+				mc = NewMarketplaceClient()
+			}
+			tmpDir, dlErr := mc.DownloadReleaseAssets(ctx, orig.Locator, *ref)
 			if dlErr != nil {
 				return dlErr
 			}
 			defer os.RemoveAll(tmpDir)
 			dir = tmpDir
+			explicitOrigin = orig
+		} else {
+			return fmt.Errorf("plugin source directory %q does not exist", rawSource)
 		}
 	}
 	manB, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
@@ -180,7 +204,8 @@ func cmdAdd(store *Store, args []string, out io.Writer) error {
 	if expected == "" {
 		expected = man.SHA256
 	}
-	rec, err := store.InstallOrUpdateWithOptions(man, wasmB, originSource, *ref, expected, InstallOptions{
+	rec, err := store.InstallOrUpdateWithOptions(man, wasmB, explicitOrigin.String(), *ref, expected, InstallOptions{
+		ExplicitOrigin:     explicitOrigin,
 		AllowPermExpand:    true,
 		AllowOriginReplace: *forceOrigin,
 	})
@@ -188,14 +213,9 @@ func cmdAdd(store *Store, args []string, out io.Writer) error {
 		return err
 	}
 	// Best-effort hot notify running VoiceKey desktop instance via local IPC
-	_ = ipc.NewClient(store.DataDir).Call(context.Background(), ipc.MethodPluginReload, nil, nil)
-	fmt.Fprintf(out, "installed %s@%s (%s)\n", rec.ID, rec.Manifest.Version, rec.SHA256)
+	_ = ipc.NewClient(store.DataDir).Call(ctx, ipc.MethodPluginReload, nil, nil)
+	fmt.Fprintf(opts.Stdout, "installed %s@%s (%s)\n", rec.ID, rec.Manifest.Version, rec.SHA256)
 	return nil
-}
-
-func downloadGitHubReleasePlugin(repo, ref string) (string, error) {
-	mc := NewMarketplaceClient()
-	return mc.DownloadReleaseAssets(context.Background(), repo, ref)
 }
 
 func cmdUpdate(store *Store, args []string, out io.Writer) error {
@@ -211,6 +231,14 @@ func cmdUpdate(store *Store, args []string, out io.Writer) error {
 		return errors.New("usage: voicekey plugin update <dir> [--sha256 <hex>] [--allow-permission-expand] [--force-replace-origin]")
 	}
 	dir := fs.Arg(0)
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("update requires an existing local plugin directory: %q", dir)
+	}
+	explicitOrigin, err := NewLocalDirOrigin(dir)
+	if err != nil {
+		return err
+	}
 	manB, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
 		return err
@@ -230,7 +258,8 @@ func cmdUpdate(store *Store, args []string, out io.Writer) error {
 	if expected == "" {
 		expected = man.SHA256
 	}
-	rec, err := store.InstallOrUpdateWithOptions(man, wasmB, dir, "update", expected, InstallOptions{
+	rec, err := store.InstallOrUpdateWithOptions(man, wasmB, explicitOrigin.String(), "update", expected, InstallOptions{
+		ExplicitOrigin:     explicitOrigin,
 		AllowPermExpand:    *allowExpand,
 		AllowOriginReplace: *forceOrigin,
 	})

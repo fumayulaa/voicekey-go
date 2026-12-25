@@ -25,12 +25,25 @@ func TestParseDeepLink(t *testing.T) {
 	}
 }
 
-func TestServerClientRoundTrip(t *testing.T) {
+func TestServerClientRoundTripAndPendingCommitDismissMethods(t *testing.T) {
 	dir := t.TempDir()
 	srv := NewServer(dir)
+	pending := "焦点切换待确认文本"
+
 	srv.Register(MethodSessionStatus, func(_ context.Context, _ json.RawMessage) (any, error) {
-		return map[string]string{"state": "idle"}, nil
+		return map[string]any{"state": "idle", "pending_confirm": pending != "", "pending_text": pending}, nil
 	})
+	srv.Register(MethodSessionCommitPending, func(_ context.Context, _ json.RawMessage) (any, error) {
+		committed := pending
+		pending = ""
+		return map[string]any{"committed": committed != "", "text": committed}, nil
+	})
+	srv.Register(MethodSessionDismissPending, func(_ context.Context, _ json.RawMessage) (any, error) {
+		had := pending != ""
+		pending = ""
+		return map[string]any{"dismissed": had}, nil
+	})
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Start(ctx); err != nil {
@@ -38,12 +51,28 @@ func TestServerClientRoundTrip(t *testing.T) {
 	}
 	defer srv.Close()
 
-	var out map[string]string
 	client := NewClient(dir)
-	if err := client.Call(ctx, MethodSessionStatus, nil, &out); err != nil {
+	var status map[string]any
+	if err := client.Call(ctx, MethodSessionStatus, nil, &status); err != nil {
 		t.Fatal(err)
 	}
-	if out["state"] != "idle" {
-		t.Fatalf("expected idle, got %+v", out)
+	if status["pending_confirm"] != true || status["pending_text"] != "焦点切换待确认文本" {
+		t.Fatalf("unexpected pending status: %+v", status)
+	}
+
+	var commitRes map[string]any
+	if err := client.Call(ctx, MethodSessionCommitPending, nil, &commitRes); err != nil {
+		t.Fatal(err)
+	}
+	if commitRes["committed"] != true || commitRes["text"] != "焦点切换待确认文本" {
+		t.Fatalf("unexpected commit result: %+v", commitRes)
+	}
+
+	var dismissRes map[string]any
+	if err := client.Call(ctx, MethodSessionDismissPending, nil, &dismissRes); err != nil {
+		t.Fatal(err)
+	}
+	if dismissRes["dismissed"] != false {
+		t.Fatalf("expected dismissed=false when already empty, got %+v", dismissRes)
 	}
 }

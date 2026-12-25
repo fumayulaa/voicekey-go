@@ -2,7 +2,7 @@
   "name": "VoiceKey",
   "slug": "voicekey",
   "identifier": "local.ccds.voicekey",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "urlSchemes": ["voicekey"],
   "resources": ["assets/sounds", "assets/icons"],
   "macos": {

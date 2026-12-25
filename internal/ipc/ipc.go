@@ -18,6 +18,8 @@ const (
 	MethodSessionStart          = "session.start"
 	MethodSessionStop           = "session.stop"
 	MethodSessionStatus         = "session.status"
+	MethodSessionCommitPending  = "session.commit_pending"
+	MethodSessionDismissPending = "session.dismiss_pending"
 	MethodPluginReload          = "plugin.reload"
 	MethodPluginHotReload       = "plugin.hot_reload"
 	MethodPluginInstallDeeplink = "plugin.install_deeplink"

@@ -24,6 +24,47 @@ func TestHudViewNoUntrackedReads(t *testing.T) {
 	}
 }
 
+func TestHudViewPendingConfirmDisplaysFullTranscriptAndClickableActions(t *testing.T) {
+	st := NewHudState()
+	confirmed := 0
+	dismissed := 0
+	st.OnConfirmPending = func() { confirmed++ }
+	st.OnDismissPending = func() { dismissed++ }
+
+	st.Apply(controller.HudSnapshot{
+		Mode:           controller.ModeIdle,
+		Recording:      false,
+		PendingConfirm: true,
+		Text:           "你好Go语言待确认全文",
+		Err:            controller.FocusChangedWarning,
+	})
+
+	tr := mygoui.NewTester(HudView(st), HudWidth, HudHeight)
+	tr.Frame()
+	if got := tr.Untracked(); len(got) > 0 {
+		t.Fatalf("HudView pending mode had untracked signal reads: %v", got)
+	}
+	// Both the warning badge AND the full pending transcript MUST be visible simultaneously!
+	if _, ok := tr.Find(controller.FocusChangedWarning); !ok {
+		t.Fatal("expected FocusChangedWarning badge in HudView")
+	}
+	if _, ok := tr.Find("你好Go语言待确认全文"); !ok {
+		t.Fatal("expected full pending transcript visible in HudView (not hidden by Err)")
+	}
+	if err := tr.Click("确认提交"); err != nil {
+		t.Fatalf("failed clicking '确认提交' button on HUD: %v", err)
+	}
+	if confirmed != 1 || dismissed != 0 {
+		t.Fatalf("expected confirmed=1 dismissed=0, got %d/%d", confirmed, dismissed)
+	}
+	if err := tr.Click("丢弃"); err != nil {
+		t.Fatalf("failed clicking '丢弃' button on HUD: %v", err)
+	}
+	if confirmed != 1 || dismissed != 1 {
+		t.Fatalf("expected confirmed=1 dismissed=1, got %d/%d", confirmed, dismissed)
+	}
+}
+
 func TestPickViewHeightAndSelection(t *testing.T) {
 	st := NewPickState()
 	st.Rows.Set([]controller.CandidateRow{

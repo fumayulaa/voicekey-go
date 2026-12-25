@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -12,6 +13,27 @@ const MaxUTF16Chunk = 20
 // ErrTargetFocusChanged indicates that the active window, edit control, or cursor/selection
 // changed (or could not be verified) when a destructive backspace rewrite was requested.
 var ErrTargetFocusChanged = errors.New("platform/typer: target edit focus or caret changed; destructive backspace halted")
+
+// EvalWin32EditSelection determines whether an EM_GETSEL SendMessageTimeoutW response
+// represents a genuine Win32 Edit/RichEdit caret selection (including empty Edit controls
+// at offset 0 where selStart=0, selEnd=0, msgRes=0), while rejecting non-Edit windows
+// (such as Chrome/Electron canvases) whose DefWindowProcW returns 0 for EM_GETSEL.
+func EvalWin32EditSelection(sendOK bool, className string, selStart, selEnd uint32, msgRes uintptr) (caretStart, caretEnd int, hasCaret bool) {
+	if !sendOK || selEnd < selStart {
+		return 0, 0, false
+	}
+	cls := strings.ToLower(strings.TrimSpace(className))
+	isEdit := strings.Contains(cls, "edit")
+	if !isEdit {
+		if selStart == 0 && selEnd == 0 {
+			return 0, 0, false
+		}
+		if selEnd < 0xFFFF && (uint32(msgRes&0xFFFF) != selStart || uint32((msgRes>>16)&0xFFFF) != selEnd) {
+			return 0, 0, false
+		}
+	}
+	return int(selStart), int(selEnd), true
+}
 
 // ComputeDiff calculates the minimal rune-level common-prefix edit transforming prev into next.
 // It returns the number of Backspace presses required and the UTF-8 suffix to inject.
