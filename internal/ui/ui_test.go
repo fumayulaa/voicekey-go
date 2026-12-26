@@ -112,7 +112,14 @@ func TestSettingsViewNavigationAndSwitches(t *testing.T) {
 	if err := tr.Click("通用"); err != nil {
 		t.Fatal(err)
 	}
+	st.Theme.Set("dark")
 	tr.Frame()
+	for _, tab := range []string{"音频", "识别", "通道对比"} {
+		if err := tr.Click(tab); err != nil {
+			t.Fatal(err)
+		}
+		tr.Frame()
+	}
 
 	if got := tr.Untracked(); len(got) > 0 {
 		t.Fatalf("SettingsView had untracked signal reads: %v", got)

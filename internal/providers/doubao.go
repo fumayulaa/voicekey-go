@@ -281,7 +281,18 @@ func (p *DoubaoProvider) Init(cfg map[string]any, _ string) error {
 	return nil
 }
 
-func (p *DoubaoProvider) Prewarm(_ context.Context) error          { return nil }
+func (p *DoubaoProvider) Prewarm(ctx context.Context) error {
+	go func() {
+		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, _ = p.loadDevice(dctx)
+	}()
+	wsURL := p.WSURL
+	if wsURL == "" {
+		wsURL = doubaoWSURL
+	}
+	return warmOrigin(ctx, wsURL)
+}
 func (p *DoubaoProvider) VerifyAuth(_ context.Context, _ string) error { return nil }
 func (p *DoubaoProvider) Close() error                             { return nil }
 

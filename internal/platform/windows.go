@@ -420,6 +420,36 @@ func (b *windowsBackend) Backspace(n int) error {
 	return sendWinInputs(inputs)
 }
 
+
+// ReplaceText atomically emits backspaces followed by UTF-16 KEYEVENTF_UNICODE
+// keystrokes in a single Win32 SendInput syscall (zero inter-call flicker).
+func (b *windowsBackend) ReplaceText(backspaces int, suffix string) error {
+	if backspaces < 0 {
+		backspaces = 0
+	}
+	if backspaces == 0 && suffix == "" {
+		return nil
+	}
+	var units []uint16
+	if suffix != "" {
+		units = utf16.Encode([]rune(suffix))
+	}
+	inputs := make([]winInput, 0, (backspaces+len(units))*2)
+	for range backspaces {
+		inputs = append(inputs,
+			makeKeyInput(vkBack, 0, 0),
+			makeKeyInput(vkBack, 0, keyeventfKeyUp),
+		)
+	}
+	for _, u := range units {
+		inputs = append(inputs,
+			makeKeyInput(0, u, keyeventfUnicode),
+			makeKeyInput(0, u, keyeventfUnicode|keyeventfKeyUp),
+		)
+	}
+	return sendWinInputs(inputs)
+}
+
 func (b *windowsBackend) TypeText(text string) error {
 	if text == "" {
 		return nil

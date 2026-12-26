@@ -155,6 +155,7 @@ func TestStreamingDisplayAndGenerateUIScreenshots(t *testing.T) {
 
 	// 5. Settings — Recognition Engines, Multi-Channel Selector & Stream Diff Typing Pipeline
 	setRec := NewSettingsState()
+	setRec.Theme.Set("dark")
 	setRec.ActivePage.Set(PageRecognize)
 	setRec.ActiveEngine.Set("all")
 	setRec.MultiChannels.Set([]string{"doubao", "qwen", "iflytek"})

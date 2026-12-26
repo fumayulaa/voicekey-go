@@ -168,7 +168,13 @@ func (p *IflytekProvider) Init(cfg map[string]any, _ string) error {
 	return nil
 }
 
-func (p *IflytekProvider) Prewarm(_ context.Context) error          { return nil }
+func (p *IflytekProvider) Prewarm(ctx context.Context) error {
+	target := p.WSURLOverride
+	if target == "" {
+		target = "wss://" + iflyHost + iflyPath
+	}
+	return warmOrigin(ctx, target)
+}
 func (p *IflytekProvider) VerifyAuth(_ context.Context, _ string) error { return nil }
 func (p *IflytekProvider) Close() error                             { return nil }
 

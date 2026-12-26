@@ -1017,7 +1017,11 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 				}
 			}
 			if framePace > 0 && lfIdx+1 < maxLead {
-				time.Sleep(framePace)
+				pace := framePace
+				if pace > 3*time.Millisecond {
+					pace = 3 * time.Millisecond
+				}
+				time.Sleep(pace)
 			}
 		}
 	} else {
@@ -1095,7 +1099,11 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 				}
 			}
 			if framePace > 0 && idx+1 < len(batch) {
-				time.Sleep(framePace)
+				pace := framePace
+				if pace > 3*time.Millisecond {
+					pace = 3 * time.Millisecond
+				}
+				time.Sleep(pace)
 			}
 		}
 	}

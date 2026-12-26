@@ -1,24 +1,31 @@
 package ui
 
 import (
+	"strings"
+
 	"github.com/egoist/mygo"
+	"github.com/fumayulaa/voicekey-go/internal/audio"
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
 
 // TrayCallbacks handles system tray menu actions.
 type TrayCallbacks struct {
 	OnSelectChannel func(id string)
+	OnSelectMic     func(deviceID, deviceName string)
 	OnTogglePause   func(paused bool)
+	OnReload        func()
 	OnOpenSettings  func()
 	OnQuit          func()
 }
 
 // BuildTrayMenu constructs the tray menu with status line, engine/plugin/group
-// radio selector, pause toggle, open settings, and quit.
+// radio selector, quick microphone submenu, pause toggle, reload, settings, and quit.
 func BuildTrayMenu(
 	statusLine string,
 	channels []vktypes.ChannelInfo,
 	activeID string,
+	mics []audio.DeviceInfo,
+	activeMicID string,
 	paused bool,
 	cb TrayCallbacks,
 ) *mygo.Menu {
@@ -39,6 +46,49 @@ func BuildTrayMenu(
 			},
 		})
 	}
+
+	activeMicName, _, activeMicVirtual := resolveActiveMicInfo(mics, activeMicID)
+	micTitle := "麦克风：" + activeMicName
+	if activeMicID == "" && !strings.Contains(activeMicName, "智能避开") {
+		micTitle = "麦克风：系统默认（" + activeMicName + "）"
+	}
+	if activeMicVirtual {
+		micTitle += " ⚠"
+	}
+	micSub := []*mygo.MenuItem{
+		{
+			Label:   "系统默认（智能自动避开虚拟静音麦）",
+			Type:    mygo.MenuItemRadio,
+			Checked: activeMicID == "",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				if cb.OnSelectMic != nil {
+					cb.OnSelectMic("", "系统默认麦克风")
+				}
+			},
+		},
+		{Type: mygo.MenuItemSeparator},
+	}
+	for _, m := range mics {
+		dev := m
+		lbl := dev.Name
+		if dev.IsDefault {
+			lbl += " [默认]"
+		}
+		if audio.IsVirtualLoopbackName(dev.Name) {
+			lbl += " [⚠ 虚拟线缆]"
+		}
+		micSub = append(micSub, &mygo.MenuItem{
+			Label:   lbl,
+			Type:    mygo.MenuItemRadio,
+			Checked: activeMicID == dev.ID,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				if cb.OnSelectMic != nil {
+					cb.OnSelectMic(dev.ID, dev.Name)
+				}
+			},
+		})
+	}
+
 	pauseLabel := "暂停监听"
 	if paused {
 		pauseLabel = "恢复监听"
@@ -46,12 +96,24 @@ func BuildTrayMenu(
 	items = append(items,
 		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
 		&mygo.MenuItem{
+			Label:   micTitle,
+			Submenu: micSub,
+		},
+		&mygo.MenuItem{
 			Label:   pauseLabel,
 			Type:    mygo.MenuItemCheckbox,
 			Checked: paused,
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				if cb.OnTogglePause != nil {
 					cb.OnTogglePause(!paused)
+				}
+			},
+		},
+		&mygo.MenuItem{
+			Label: "重新加载配置 / 插件",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				if cb.OnReload != nil {
+					cb.OnReload()
 				}
 			},
 		},
@@ -82,6 +144,8 @@ func NewAppTray(
 	statusLine string,
 	channels []vktypes.ChannelInfo,
 	activeID string,
+	mics []audio.DeviceInfo,
+	activeMicID string,
 	paused bool,
 	cb TrayCallbacks,
 ) (*mygo.Tray, error) {
@@ -90,6 +154,6 @@ func NewAppTray(
 		Icon:           iconPNG,
 		IconIsTemplate: true,
 		ToolTip:        "VoiceKey",
-		Menu:           BuildTrayMenu(statusLine, channels, activeID, paused, cb),
+		Menu:           BuildTrayMenu(statusLine, channels, activeID, mics, activeMicID, paused, cb),
 	})
 }

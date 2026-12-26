@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"io"
+	"crypto/tls"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -109,10 +112,27 @@ func pcmBytes(frame vktypes.EncodedFrame) []byte {
 	return out
 }
 
+var sharedWSTransport = &http.Transport{
+	Proxy:               http.ProxyFromEnvironment,
+	MaxIdleConns:        16,
+	MaxIdleConnsPerHost: 4,
+	IdleConnTimeout:     90 * time.Second,
+	ForceAttemptHTTP2:   false,
+	TLSClientConfig: &tls.Config{
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
+	},
+}
+
+var sharedWSHTTPClient = &http.Client{
+	Transport: sharedWSTransport,
+	Timeout:   10 * time.Second,
+}
+
 func dialWS(ctx context.Context, rawURL string, headers http.Header, subprotocols []string) (*websocket.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	opts := &websocket.DialOptions{
+		HTTPClient:   sharedWSHTTPClient,
 		HTTPHeader:   headers,
 		Subprotocols: subprotocols,
 	}
@@ -122,6 +142,32 @@ func dialWS(ctx context.Context, rawURL string, headers http.Header, subprotocol
 	}
 	conn.SetReadLimit(16 << 20)
 	return conn, nil
+}
+
+func warmOrigin(ctx context.Context, rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return err
+	}
+	scheme := u.Scheme
+	switch scheme {
+	case "wss":
+		scheme = "https"
+	case "ws":
+		scheme = "http"
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodHead, scheme+"://"+u.Host+"/", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := sharedWSHTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
 }
 
 func queryEncodeRFC3986(s string) string {

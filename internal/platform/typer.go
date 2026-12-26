@@ -53,15 +53,24 @@ func EvalWin32EditSelection(sendOK bool, className string, selStart, selEnd uint
 
 // ComputeDiff calculates the minimal rune-level common-prefix edit transforming prev into next.
 // It returns the number of Backspace presses required and the UTF-8 suffix to inject.
+// AtomicReplacer is an optional Backend extension that emits backspaces and a
+// UTF-8 suffix in a single OS input batch (e.g. one Win32 SendInput syscall).
+type AtomicReplacer interface {
+	ReplaceText(backspaces int, suffix string) error
+}
+
 func ComputeDiff(prev, next string) (backspaces int, suffix string) {
-	prevRunes := []rune(prev)
-	nextRunes := []rune(next)
-	common := 0
-	limit := min(len(prevRunes), len(nextRunes))
-	for common < limit && prevRunes[common] == nextRunes[common] {
-		common++
+	i, j := 0, 0
+	for i < len(prev) && j < len(next) {
+		pr, pw := utf8.DecodeRuneInString(prev[i:])
+		nr, nw := utf8.DecodeRuneInString(next[j:])
+		if pr != nr {
+			break
+		}
+		i += pw
+		j += nw
 	}
-	return len(prevRunes) - common, string(nextRunes[common:])
+	return utf8.RuneCountInString(prev[i:]), next[j:]
 }
 
 // SplitUTF16Chunks splits s into UTF-16 code-unit slices of at most maxUnits each,
@@ -150,10 +159,24 @@ func (t *Typer) Update(text string) error {
 			t.pending = text
 			return ErrTargetFocusChanged
 		}
+		if ar, ok := t.backend.(AtomicReplacer); ok {
+			if err := ar.ReplaceText(bs, suffix); err != nil {
+				return err
+			}
+			t.expectedCaret = t.expectedCaret - bs + utf8.RuneCountInString(suffix)
+			t.typed = text
+			return nil
+		}
 		if err := t.backend.Backspace(bs); err != nil {
 			return err
 		}
 		t.expectedCaret -= bs
+		prefix := t.typed
+		for range bs {
+			_, sz := utf8.DecodeLastRuneInString(prefix)
+			prefix = prefix[:len(prefix)-sz]
+		}
+		t.typed = prefix
 	} else if !t.canAppendToTarget() {
 		t.degraded = true
 		t.pending = text

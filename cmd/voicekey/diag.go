@@ -327,7 +327,7 @@ func runDiag(args []string) error {
 			if strings.TrimSpace(cfg.Mic) == "" && rep.MicCapture.MaxDBFS <= -99.0 {
 				for _, m := range mics {
 					if m.IsDefault && audio.IsVirtualLoopbackName(m.Name) {
-						rep.MicCapture.Advisory = fmt.Sprintf("OS default microphone is virtual loopback %q (-100 dBFS digital silence); select a physical/wireless mic in Settings -> Audio or via 'vkctl set-mic <name>'", m.Name)
+						rep.MicCapture.Advisory = fmt.Sprintf("OS default microphone %q is a virtual loopback cable; auto-selected real microphone %q (or switch explicitly via 'vkctl set-mic <name>')", m.Name, rep.MicCapture.ActiveDevice)
 						break
 					}
 				}

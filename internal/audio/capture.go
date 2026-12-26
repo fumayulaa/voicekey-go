@@ -71,7 +71,7 @@ func ListMicrophones() ([]DeviceInfo, error) {
 // when no application is actively routing audio into it.
 func IsVirtualLoopbackName(name string) bool {
 	lower := strings.ToLower(name)
-	for _, kw := range []string{"cable output", "vb-audio virtual cable", "stereo mix", "立体声混音", "blackhole", "soundflower"} {
+	for _, kw := range []string{"cable output", "vb-audio", "vb-cable", "voicemeeter", "stereo mix", "立体声混音", "blackhole", "soundflower", "loopback"} {
 		if strings.Contains(lower, kw) {
 			return true
 		}
@@ -82,6 +82,33 @@ func IsVirtualLoopbackName(name string) bool {
 // ResolveMicrophone matches preferred against available microphones by exact ID, exact Name
 // (case-insensitive, for backward compatibility with original Rust VoiceKey settings.json),
 // or substring Name match.
+
+// SelectSmartDefaultMicrophone returns a real non-loopback microphone when the OS
+// default microphone is a virtual loopback cable (such as VB-Audio CABLE Output on Windows),
+// preventing out-of-the-box -100 dBFS silent recordings when settings.json has mic="".
+func SelectSmartDefaultMicrophone() (DeviceInfo, bool) {
+	devs, err := ListMicrophones()
+	if err != nil || len(devs) == 0 {
+		return DeviceInfo{}, false
+	}
+	for _, d := range devs {
+		if d.IsDefault && !IsVirtualLoopbackName(d.Name) {
+			return DeviceInfo{}, false
+		}
+	}
+	for _, d := range devs {
+		if !IsVirtualLoopbackName(d.Name) && d.Channels > 0 {
+			return d, true
+		}
+	}
+	for _, d := range devs {
+		if !IsVirtualLoopbackName(d.Name) {
+			return d, true
+		}
+	}
+	return DeviceInfo{}, false
+}
+
 func ResolveMicrophone(preferred string) (DeviceInfo, bool) {
 	preferred = strings.TrimSpace(preferred)
 	if preferred == "" || strings.EqualFold(preferred, "default") {
@@ -352,9 +379,15 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 
 	c.sink = onFrame
 	preferredID := strings.TrimSpace(c.DeviceID)
-	if strings.EqualFold(preferredID, "default") {
+	explicit := preferredID != "" && !strings.EqualFold(preferredID, "default")
+	if !explicit {
 		preferredID = ""
-	} else if c.Backend == nil && preferredID != "" {
+		if c.Backend == nil {
+			if smart, ok := SelectSmartDefaultMicrophone(); ok {
+				preferredID = smart.ID
+			}
+		}
+	} else if c.Backend == nil {
 		if resolved, ok := ResolveMicrophone(preferredID); ok {
 			preferredID = resolved.ID
 		}

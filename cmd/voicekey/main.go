@@ -36,7 +36,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.5"
+const AppVersion = "1.0.6"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -347,7 +347,7 @@ func extractDeepLinkArg(args []string) string {
 	return ""
 }
 
-func parseDesktopFlags(args []string) (headlessNoShow bool) {
+func parseDesktopFlags(args []string) (headlessNoShow bool, replace bool) {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--data-dir":
@@ -357,9 +357,40 @@ func parseDesktopFlags(args []string) (headlessNoShow bool) {
 			}
 		case "--minimized", "--tray-only", "--hidden":
 			headlessNoShow = true
+		case "--replace", "--restart":
+			replace = true
 		}
 	}
-	return headlessNoShow
+	return headlessNoShow, replace
+}
+
+func probeRunningDaemonVersion(dataDir string) (version string, running bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	var status struct {
+		Version string `json:"version"`
+	}
+	if err := ipc.NewClient(dataDir).Call(ctx, ipc.MethodSessionStatus, nil, &status); err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(status.Version), true
+}
+
+func quitRunningDaemonAndAcquireLock(dataDir string, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = ipc.NewClient(dataDir).Call(ctx, ipc.MethodDaemonQuit, nil, nil)
+	cancel()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		if mygo.App.RequestSingleInstanceLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func buildHotkeyConfigFromSettings(cfg settings.Settings) platform.HotkeyConfig {
@@ -419,13 +450,23 @@ func trayStatusHeading(cfg settings.Settings, paused bool) string {
 }
 
 func runDesktopApp(args []string) error {
-	trayOnlyFlag := parseDesktopFlags(args)
+	trayOnlyFlag, replaceFlag := parseDesktopFlags(args)
 	dataDir := settings.DataDir()
 
 	mygo.App.SetName("VoiceKey")
 	mygo.App.SetVersion(AppVersion)
 
-	if !mygo.App.RequestSingleInstanceLock() {
+	shouldReplace := replaceFlag
+	if !shouldReplace {
+		if runningVer, ok := probeRunningDaemonVersion(dataDir); ok && runningVer != AppVersion {
+			shouldReplace = true
+		}
+	}
+	if shouldReplace {
+		if !quitRunningDaemonAndAcquireLock(dataDir, 4*time.Second) {
+			return nil
+		}
+	} else if !mygo.App.RequestSingleInstanceLock() {
 		if dl := extractDeepLinkArg(args); dl != "" {
 			if spec, err := ipc.ParseDeepLink(dl); err == nil {
 				_ = ipc.NewClient(dataDir).Call(context.Background(), ipc.MethodPluginInstallDeeplink, spec, nil)
@@ -620,7 +661,9 @@ func runDesktopApp(args []string) error {
 	settingsState.HoldKeyName.Set(cfg.HoldDisplayName())
 	settingsState.TapKeyName.Set(cfg.TapDisplayName())
 	settingsState.SelectedMicID.Set(cfg.Mic)
+	var trayMics []audio.DeviceInfo
 	if mics, merr := audio.ListMicrophones(); merr == nil {
+		trayMics = mics
 		settingsState.AvailableMics.Set(mics)
 		for _, m := range mics {
 			if cfg.Mic != "" && m.ID == cfg.Mic {
@@ -628,6 +671,22 @@ func runDesktopApp(args []string) error {
 			}
 		}
 	}
+	// Background connection/TLS Prewarm for active & multi-channel ASR providers
+	go func(initProvs []vktypes.Provider, initCfg settings.Settings) {
+		pwCtx, pwCancel := context.WithTimeout(appCtx, 6*time.Second)
+		defer pwCancel()
+		want := map[string]bool{initCfg.Channel: true}
+		if initCfg.Channel == "all" || strings.HasPrefix(initCfg.Channel, "group/") {
+			for _, m := range initCfg.Multi {
+				want[m] = true
+			}
+		}
+		for _, p := range initProvs {
+			if want[p.Manifest().ID] {
+				_ = p.Prewarm(pwCtx)
+			}
+		}
+	}(provs, cfg)
 	settingsState.QwenApp.LoggedIn.Set(accStore.Has(settings.QwenAppLogin))
 	if settingsState.QwenApp.LoggedIn.Peek() {
 		settingsState.QwenApp.Status.Set("已登录")
@@ -1287,7 +1346,13 @@ func runDesktopApp(args []string) error {
 		}
 		settingsState.OnRefreshMics = func() {
 			if mics, merr := audio.ListMicrophones(); merr == nil {
+				cfgMu.Lock()
+				trayMics = mics
+				cfgMu.Unlock()
 				settingsState.AvailableMics.Set(mics)
+				if rebuildTrayFn != nil {
+					rebuildTrayFn()
+				}
 			}
 			stopMeter()
 			syncMeterPreviewFn()
@@ -1459,6 +1524,19 @@ func runDesktopApp(args []string) error {
 						})
 					}
 				},
+				OnSelectMic: func(deviceID, deviceName string) {
+					stopMeter()
+					applyAndSaveSettings(func(s *settings.Settings) {
+						s.Mic = deviceID
+					})
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.SelectedMicID.Set(deviceID)
+							settingsState.SelectedMic.Set(deviceName)
+						})
+					}
+					syncMeterPreviewFn()
+				},
 				OnTogglePause: func(p bool) {
 					pausedAtomic.Store(p)
 					if hm != nil {
@@ -1467,6 +1545,11 @@ func runDesktopApp(args []string) error {
 					if rebuildTrayFn != nil {
 						rebuildTrayFn()
 					}
+				},
+				OnReload: func() {
+					go func() {
+						_, _ = reloadFn(appCtx, nil)
+					}()
 				},
 				OnOpenSettings: func() {
 					if settingsWin != nil {
@@ -1489,9 +1572,10 @@ func runDesktopApp(args []string) error {
 			}
 			cfgMu.Lock()
 			curCfg := cfg
+			micsSnap := append([]audio.DeviceInfo(nil), trayMics...)
 			cfgMu.Unlock()
 			p := pausedAtomic.Load()
-			menu := vkui.BuildTrayMenu(trayStatusHeading(curCfg, p), chanInfos, curCfg.Channel, p, makeTrayCallbacks())
+			menu := vkui.BuildTrayMenu(trayStatusHeading(curCfg, p), chanInfos, curCfg.Channel, micsSnap, curCfg.Mic, p, makeTrayCallbacks())
 			tray.SetMenu(menu)
 		}
 
@@ -1500,6 +1584,8 @@ func runDesktopApp(args []string) error {
 			trayStatusHeading(cfg, false),
 			chanInfos,
 			cfg.Channel,
+			trayMics,
+			cfg.Mic,
 			false,
 			makeTrayCallbacks(),
 		)
