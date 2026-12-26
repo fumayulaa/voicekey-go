@@ -985,7 +985,7 @@ func runDesktopApp(args []string) error {
 					appLog.Info("hud_transition",
 						slog.String("mode", snap.Mode.String()),
 						slog.String("stage", stage),
-						slog.Bool("focus_changed", snap.PendingConfirm),
+						slog.Bool("pending_confirm", snap.PendingConfirm),
 						slog.Int("char_count", len([]rune(snap.Text))),
 						slog.String("error_code", applog.NormalizeErrorCode(snap.Err)),
 					)

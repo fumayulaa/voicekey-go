@@ -461,3 +461,87 @@ func TestLargeCrashDumpOver64KiBAndMultiCrash(t *testing.T) {
 		t.Fatalf("multi-crash offline summary mismatch: %+v", off2.Crash)
 	}
 }
+
+func TestExtractCrashSummaryMultiLinePanicContinuationNoLeak(t *testing.T) {
+	secret := "REVIEW_FAKE_SECRET_3868"
+
+	// Case 1: Go runtime indents multi-line panic continuation lines with '\t'.
+	// Without a paired column-0 voicekey-go function line, it must NEVER be treated as a stack frame.
+	noStack := "panic: failed to open source\n\t/src/voicekey-go/" + secret + ".go:42\n"
+	sig1, frame1 := ExtractCrashSummary([]byte(noStack))
+	if sig1 != "panic" || frame1 != "" {
+		t.Fatalf("multi-line panic continuation leaked as frame: sig=%q frame=%q", sig1, frame1)
+	}
+
+	// Case 2: Multi-line panic continuation followed by a real Go stack must skip the continuation
+	// and extract only the real paired stack frame.
+	withRealStack := noStack + "\ngoroutine 1 [running]:\n" +
+		"github.com/fumayulaa/voicekey-go/internal/platform.(*darwinBackend).PasteText(0x1)\n" +
+		"\t/src/voicekey-go/internal/platform/darwin.go:555 +0x24\n"
+	sig2, frame2 := ExtractCrashSummary([]byte(withRealStack))
+	want := "internal/platform.(*darwinBackend).PasteText @ internal/platform/darwin.go:555"
+	if sig2 != "panic" || frame2 != want {
+		t.Fatalf("expected sig=panic frame=%q, got sig=%q frame=%q", want, sig2, frame2)
+	}
+	if strings.Contains(frame2, secret) {
+		t.Fatalf("secret leaked into frame: %q", frame2)
+	}
+}
+
+func TestNewCrashClearsStaleFrameWhenUnmatched(t *testing.T) {
+	dir := t.TempDir()
+	crashPath := filepath.Join(dir, CrashLogName)
+
+	// Boot 1: empty baseline.
+	lg1 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-stale1", PID: 1}})
+	lg1.InspectStartupCrash()
+	lg1.SyncPostRunBaseline()
+	lg1.Close(2 * time.Second)
+
+	// Crash 1: SIGSEGV with a valid PasteText frame.
+	c1 := "SIGSEGV: segmentation violation\n\ngoroutine 1 [syscall]:\n" +
+		"github.com/fumayulaa/voicekey-go/internal/platform.(*darwinBackend).PasteText(0x1)\n" +
+		"\t/src/voicekey-go/internal/platform/darwin.go:555 +0x24\n"
+	if err := os.WriteFile(crashPath, []byte(c1), 0o600); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+
+	// Boot 2 records SIGSEGV + PasteText frame in runtime_state.json.
+	lg2 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-stale2", PID: 2}})
+	a2 := lg2.InspectStartupCrash()
+	if a2.CrashSignal != "SIGSEGV" || !strings.Contains(a2.CrashFrame, "darwin.go:555") {
+		t.Fatalf("boot 2 expected SIGSEGV PasteText frame, got %+v", a2)
+	}
+	lg2.SyncPostRunBaseline()
+	lg2.Close(2 * time.Second)
+
+	// Crash 2: panic with only main.main (no voicekey-go paired stack frame).
+	c2 := "\npanic: out of memory\n\ngoroutine 1 [running]:\nmain.main()\n\t/tmp/other/main.go:10 +0x10\n"
+	f, err := os.OpenFile(crashPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("append c2: %v", err)
+	}
+	_, _ = f.WriteString(c2)
+	_ = f.Close()
+
+	// Boot 3 must record panic with EMPTY frame (must NOT carry over stale PasteText frame!).
+	lg3 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-stale3", PID: 3}})
+	a3 := lg3.InspectStartupCrash()
+	if a3.Kind != "previous_crash_detected" || a3.CrashSignal != "panic" || a3.CrashFrame != "" {
+		t.Fatalf("boot 3 expected panic with empty frame, got %+v", a3)
+	}
+	lg3.Close(2 * time.Second)
+
+	// Both runtime_state.json and offline ReadLogs(--crash) must reflect panic + empty frame.
+	off, err := ReadLogs(ReadLogsOptions{Dir: dir, CrashOnly: true})
+	if err != nil {
+		t.Fatalf("ReadLogs --crash: %v", err)
+	}
+	if off.Crash == nil || off.Crash.LatestSignal != "panic" || off.Crash.LatestFrame != "" {
+		t.Fatalf("offline crash summary carried over stale frame: %+v", off.Crash)
+	}
+	st, ok := loadRuntimeState(filepath.Join(dir, StateFileName))
+	if !ok || st.LastCrashSignal != "panic" || st.LastCrashFrame != "" {
+		t.Fatalf("runtime_state.json carried over stale frame: %+v", st)
+	}
+}

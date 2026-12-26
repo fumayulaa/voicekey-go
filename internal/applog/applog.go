@@ -147,6 +147,7 @@ var allowedKeys = map[string]struct{}{
 	"stop_reason":        {},
 	"outcome":            {},
 	"focus_changed":      {},
+	"pending_confirm":    {},
 	"app_name":           {},
 	"duration_ms":        {},
 	"latency_ms":         {},
@@ -697,10 +698,7 @@ func (l *Logger) InspectStartupCrash() StartupAnomaly {
 		lastAbnormal = "previous_crash_detected"
 		lastAbnormalAt = nowStr
 		if sig != "" && sig != "unknown" {
-			lastCrashSig = sig
-		}
-		if frame != "" {
-			lastCrashFrame = frame
+			lastCrashSig, lastCrashFrame = sig, frame
 		}
 	} else if !prev.CleanShutdown {
 		anomaly.Kind = "unclean_exit"
@@ -874,6 +872,7 @@ func ExtractCrashSummary(raw []byte) (signalKind string, topFrame string) {
 			break
 		}
 		// Match strictly paired Go stack lines: column-0 symbol line followed by tab-indented .go:line.
+		// Never accept standalone tab-indented lines because Go runtime indents multi-line panic messages with '\t'.
 		if m := reVKStackFunc.FindStringSubmatch(rawLine); len(m) >= 2 {
 			candFunc := m[1]
 			if i+1 < limit {
@@ -884,22 +883,10 @@ func ExtractCrashSummary(raw []byte) (signalKind string, topFrame string) {
 					break
 				}
 			}
-			continue
-		}
-		if fileLine == "" {
-			if fm := reVKStackFile.FindStringSubmatch(rawLine); len(fm) >= 2 {
-				fileLine = fm[1]
-				break
-			}
 		}
 	}
-	switch {
-	case funcSym != "" && fileLine != "":
+	if funcSym != "" && fileLine != "" {
 		topFrame = sanitizeString(funcSym + " @ " + fileLine)
-	case fileLine != "":
-		topFrame = sanitizeString(fileLine)
-	default:
-		topFrame = ""
 	}
 	return sanitizeString(signalKind), topFrame
 }
@@ -1089,10 +1076,7 @@ func buildCrashSummaryReport(crashPath, statePath string) *CrashSummaryReport {
 	count, sig, frame := scanLatestCrashInFile(crashPath, 0)
 	rep.CrashCount = count
 	if sig != "" && sig != "unknown" {
-		rep.LatestSignal = sig
-	}
-	if frame != "" {
-		rep.LatestFrame = frame
+		rep.LatestSignal, rep.LatestFrame = sig, frame
 	}
 	return rep
 }
