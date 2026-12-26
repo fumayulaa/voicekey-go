@@ -35,6 +35,7 @@ type TrayCallbacks struct {
 	OnOpenOnboarding     func()
 	OnTogglePause        func(paused bool)
 	OnReload             func()
+	OnOpenLogsDir        func()
 	OnOpenSettings       func()
 	OnQuit               func()
 }
@@ -238,6 +239,16 @@ func BuildTrayMenu(
 				}
 			},
 		},
+	)
+	if cb.OnOpenLogsDir != nil {
+		items = append(items, &mygo.MenuItem{
+			Label: "打开日志目录",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				cb.OnOpenLogsDir()
+			},
+		})
+	}
+	items = append(items,
 		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
 		&mygo.MenuItem{
 			Label: "退出 VoiceKey",

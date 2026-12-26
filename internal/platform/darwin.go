@@ -128,7 +128,7 @@ type darwinSymbols struct {
 	axIsProcessTrusted            func() bool
 	axUIElementCreateSystemWide   func() uintptr
 	axUIElementCopyAttributeValue func(elem uintptr, attr uintptr, value *uintptr) int32
-	axValueGetValue               func(val uintptr, valType int32, outPtr uintptr) bool
+	axValueGetValue               func(val uintptr, valType int32, outPtr unsafe.Pointer) bool
 	isSecureEventInputEnabled     func() bool
 
 	// ObjC runtime (AppKit NSPasteboard + NSWorkspace + NSRunningApplication)
@@ -139,8 +139,8 @@ type darwinSymbols struct {
 	objcMsgSend            uintptr
 
 	// CoreAudio
-	audioObjectGetPropertyData    func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual uintptr, dataSize *uint32, data uintptr) int32
-	audioObjectSetPropertyData    func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual uintptr, dataSize uint32, data uintptr) int32
+	audioObjectGetPropertyData    func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual unsafe.Pointer, dataSize *uint32, data unsafe.Pointer) int32
+	audioObjectSetPropertyData    func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual unsafe.Pointer, dataSize uint32, data unsafe.Pointer) int32
 	audioObjectHasProperty        func(id uint32, addr *audioObjectPropertyAddress) bool
 	audioObjectIsPropertySettable func(id uint32, addr *audioObjectPropertyAddress, settable *bool) int32
 }
@@ -544,6 +544,23 @@ func (b *darwinBackend) TypeText(text string) error {
 	return nil
 }
 
+// withMacAutoreleasePool pins the current goroutine to its OS thread for the
+// entire lifetime of an Objective-C autorelease pool. libobjc stores
+// AutoreleasePoolPage::hotPage() in pthread TLS; popping a pool after the Go
+// scheduler migrates the goroutine onto another OS thread dereferences a NULL
+// page (+0x10) and terminates the process with SIGSEGV.
+//
+// Defer order is LIFO: UnlockOSThread is registered first so
+// objc_autoreleasePoolPop always executes before the OS thread is unlocked,
+// including on early returns and panics.
+func withMacAutoreleasePool(fn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := macSym.objcAutoreleasePoolPsh()
+	defer macSym.objcAutoreleasePoolPop(pool)
+	fn()
+}
+
 func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
@@ -551,62 +568,80 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 	if err := macSym.load(); err != nil {
 		return err
 	}
-	pool := macSym.objcAutoreleasePoolPsh()
-	defer macSym.objcAutoreleasePoolPop(pool)
 
-	pb := macPasteboardGeneral()
-	if pb == 0 {
-		return errors.New("platform/darwin: NSPasteboard generalPasteboard returned nil")
-	}
-
-	leaseGen, afterWrite, err := b.clipLease.ExecutePasteLocked(
-		func(shouldSnapshot func(uint64) bool) ([]macPasteboardItemSnap, uint64, error) {
-			needSnapshot := shouldSnapshot(uint64(macPasteboardChangeCount(pb)))
-			var saved []macPasteboardItemSnap
-			if needSnapshot {
-				var serr error
-				saved, serr = macPasteboardSnapshot(pb)
-				if serr != nil {
-					return nil, 0, serr
-				}
-			}
-			ownedCount, werr := macPasteboardWriteString(pb, text)
-			if werr != nil {
-				return nil, 0, werr
-			}
-			return saved, ownedCount, nil
-		},
+	var (
+		leaseGen   uint64
+		afterWrite uint64
+		pasteErr   error
 	)
-	if err != nil {
-		return err
-	}
+	withMacAutoreleasePool(func() {
+		pb := macPasteboardGeneral()
+		if pb == 0 {
+			pasteErr = errors.New("platform/darwin: NSPasteboard generalPasteboard returned nil")
+			return
+		}
 
-	if kerr := errors.Join(
-		b.postKey(macKeyV, true, cgFlagCmd),
-		b.postKey(macKeyV, false, cgFlagCmd),
-	); kerr != nil {
-		_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
-			if uint64(macPasteboardChangeCount(pb)) != expected {
-				return nil
-			}
-			return macPasteboardRestore(pb, orig)
-		})
-		return kerr
+		var err error
+		leaseGen, afterWrite, err = b.clipLease.ExecutePasteLocked(
+			func(shouldSnapshot func(uint64) bool) ([]macPasteboardItemSnap, uint64, error) {
+				needSnapshot := shouldSnapshot(uint64(macPasteboardChangeCount(pb)))
+				var saved []macPasteboardItemSnap
+				if needSnapshot {
+					var serr error
+					saved, serr = macPasteboardSnapshot(pb)
+					if serr != nil {
+						return nil, 0, serr
+					}
+				}
+				ownedCount, werr := macPasteboardWriteString(pb, text)
+				if werr != nil {
+					return nil, 0, werr
+				}
+				return saved, ownedCount, nil
+			},
+		)
+		if err != nil {
+			pasteErr = err
+			return
+		}
+
+		if kerr := errors.Join(
+			b.postKey(macKeyV, true, cgFlagCmd),
+			b.postKey(macKeyV, false, cgFlagCmd),
+		); kerr != nil {
+			_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
+				if uint64(macPasteboardChangeCount(pb)) != expected {
+					return nil
+				}
+				return macPasteboardRestore(pb, orig)
+			})
+			pasteErr = kerr
+			return
+		}
+	})
+	if pasteErr != nil {
+		return pasteErr
 	}
 
 	go func() {
 		time.Sleep(PasteRestoreDelay)
-		_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
-			restorePool := macSym.objcAutoreleasePoolPsh()
-			defer macSym.objcAutoreleasePoolPop(restorePool)
-			p := macPasteboardGeneral()
-			if p == 0 || uint64(macPasteboardChangeCount(p)) != expected {
-				return nil
-			}
-			return macPasteboardRestore(p, orig)
-		})
+		b.completeDelayedPasteRestore(leaseGen, afterWrite)
 	}()
 	return nil
+}
+
+func (b *darwinBackend) completeDelayedPasteRestore(leaseGen, afterWrite uint64) {
+	_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
+		var rerr error
+		withMacAutoreleasePool(func() {
+			p := macPasteboardGeneral()
+			if p == 0 || uint64(macPasteboardChangeCount(p)) != expected {
+				return
+			}
+			rerr = macPasteboardRestore(p, orig)
+		})
+		return rerr
+	})
 }
 
 func macObjcCall0(obj, sel uintptr) uintptr {
@@ -824,62 +859,62 @@ func (b *darwinBackend) FrontApplication() FrontApp {
 	if err := macSym.load(); err != nil {
 		return FrontApp{}
 	}
-	pool := macSym.objcAutoreleasePoolPsh()
-	defer macSym.objcAutoreleasePoolPop(pool)
+	var out FrontApp
+	withMacAutoreleasePool(func() {
+		wsCls := macSym.objcGetClass("NSWorkspace")
+		if wsCls == 0 {
+			return
+		}
+		ws := macObjcCall0(wsCls, macSym.selRegisterName("sharedWorkspace"))
+		if ws == 0 {
+			return
+		}
+		app := macObjcCall0(ws, macSym.selRegisterName("frontmostApplication"))
+		if app == 0 {
+			return
+		}
+		pid := int(int32(macObjcCall0(app, macSym.selRegisterName("processIdentifier"))))
+		bundleID := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("bundleIdentifier")))
+		name := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("localizedName")))
 
-	wsCls := macSym.objcGetClass("NSWorkspace")
-	if wsCls == 0 {
-		return FrontApp{}
-	}
-	ws := macObjcCall0(wsCls, macSym.selRegisterName("sharedWorkspace"))
-	if ws == 0 {
-		return FrontApp{}
-	}
-	app := macObjcCall0(ws, macSym.selRegisterName("frontmostApplication"))
-	if app == 0 {
-		return FrontApp{}
-	}
-	pid := int(int32(macObjcCall0(app, macSym.selRegisterName("processIdentifier"))))
-	bundleID := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("bundleIdentifier")))
-	name := macCFStringToGo(macObjcCall0(app, macSym.selRegisterName("localizedName")))
+		out = FrontApp{
+			Name:     name,
+			BundleID: bundleID,
+			PID:      pid,
+		}
 
-	out := FrontApp{
-		Name:     name,
-		BundleID: bundleID,
-		PID:      pid,
-	}
-
-	// Query Accessibility focused UI element and selected text range so intra-window
-	// field switches or cursor moves are detected reliably before destructive backspaces.
-	if macSym.axIsProcessTrusted() && macSym.axUIElementCreateSystemWide != nil {
-		sysElem := macSym.axUIElementCreateSystemWide()
-		if sysElem != 0 {
-			defer macSym.cfRelease(sysElem)
-			attrFocus := macSym.cfStringCreateWithCString(0, "AXFocusedUIElement", cfStringEncodingUTF8)
-			if attrFocus != 0 {
-				defer macSym.cfRelease(attrFocus)
-				var focusedElem uintptr
-				if macSym.axUIElementCopyAttributeValue(sysElem, attrFocus, &focusedElem) == 0 && focusedElem != 0 {
-					defer macSym.cfRelease(focusedElem)
-					out.FocusHandle = macSym.cfHash(focusedElem)
-					attrRange := macSym.cfStringCreateWithCString(0, "AXSelectedTextRange", cfStringEncodingUTF8)
-					if attrRange != 0 {
-						defer macSym.cfRelease(attrRange)
-						var rangeVal uintptr
-						if macSym.axUIElementCopyAttributeValue(focusedElem, attrRange, &rangeVal) == 0 && rangeVal != 0 {
-							defer macSym.cfRelease(rangeVal)
-							var cfr macCFRange
-							if macSym.axValueGetValue(rangeVal, kAXValueCFRangeType, uintptr(unsafe.Pointer(&cfr))) && cfr.location >= 0 && cfr.length >= 0 {
-								out.CaretStart = cfr.location
-								out.CaretEnd = cfr.location + cfr.length
-								out.HasCaret = true
+		// Query Accessibility focused UI element and selected text range so intra-window
+		// field switches or cursor moves are detected reliably before destructive backspaces.
+		if macSym.axIsProcessTrusted() && macSym.axUIElementCreateSystemWide != nil {
+			sysElem := macSym.axUIElementCreateSystemWide()
+			if sysElem != 0 {
+				defer macSym.cfRelease(sysElem)
+				attrFocus := macSym.cfStringCreateWithCString(0, "AXFocusedUIElement", cfStringEncodingUTF8)
+				if attrFocus != 0 {
+					defer macSym.cfRelease(attrFocus)
+					var focusedElem uintptr
+					if macSym.axUIElementCopyAttributeValue(sysElem, attrFocus, &focusedElem) == 0 && focusedElem != 0 {
+						defer macSym.cfRelease(focusedElem)
+						out.FocusHandle = macSym.cfHash(focusedElem)
+						attrRange := macSym.cfStringCreateWithCString(0, "AXSelectedTextRange", cfStringEncodingUTF8)
+						if attrRange != 0 {
+							defer macSym.cfRelease(attrRange)
+							var rangeVal uintptr
+							if macSym.axUIElementCopyAttributeValue(focusedElem, attrRange, &rangeVal) == 0 && rangeVal != 0 {
+								defer macSym.cfRelease(rangeVal)
+								var cfr macCFRange
+								if macSym.axValueGetValue(rangeVal, kAXValueCFRangeType, unsafe.Pointer(&cfr)) && cfr.location >= 0 && cfr.length >= 0 {
+									out.CaretStart = cfr.location
+									out.CaretEnd = cfr.location + cfr.length
+									out.HasCaret = true
+								}
 							}
 						}
 					}
 				}
 			}
 		}
-	}
+	})
 	return out
 }
 
@@ -890,18 +925,17 @@ func (b *darwinBackend) RestoreFrontApp(app FrontApp) error {
 	if err := macSym.load(); err != nil {
 		return err
 	}
-	pool := macSym.objcAutoreleasePoolPsh()
-	defer macSym.objcAutoreleasePoolPop(pool)
-
-	cls := macSym.objcGetClass("NSRunningApplication")
-	if cls == 0 {
-		return nil
-	}
-	runApp := macObjcCall1(cls, macSym.selRegisterName("runningApplicationWithProcessIdentifier:"), uintptr(int32(app.PID)))
-	if runApp == 0 {
-		return nil
-	}
-	macObjcCall1(runApp, macSym.selRegisterName("activateWithOptions:"), 2)
+	withMacAutoreleasePool(func() {
+		cls := macSym.objcGetClass("NSRunningApplication")
+		if cls == 0 {
+			return
+		}
+		runApp := macObjcCall1(cls, macSym.selRegisterName("runningApplicationWithProcessIdentifier:"), uintptr(int32(app.PID)))
+		if runApp == 0 {
+			return
+		}
+		macObjcCall1(runApp, macSym.selRegisterName("activateWithOptions:"), 2)
+	})
 	return nil
 }
 
@@ -926,7 +960,7 @@ func (v *darwinVolumeBackend) DefaultSnapshot() (OutputVolumeSnapshot, bool) {
 	}
 	var devID uint32
 	size := uint32(unsafe.Sizeof(devID))
-	if macSym.audioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, 0, &size, uintptr(unsafe.Pointer(&devID))) != 0 || devID == 0 {
+	if macSym.audioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nil, &size, unsafe.Pointer(&devID)) != 0 || devID == 0 {
 		return OutputVolumeSnapshot{}, false
 	}
 	return v.snapshotDeviceID(devID)
@@ -951,7 +985,7 @@ func (v *darwinVolumeBackend) snapshotDeviceID(devID uint32) (OutputVolumeSnapsh
 	}
 	var uidRef uintptr
 	uidSize := uint32(unsafe.Sizeof(uidRef))
-	if macSym.audioObjectGetPropertyData(devID, &uidAddr, 0, 0, &uidSize, uintptr(unsafe.Pointer(&uidRef))) != 0 || uidRef == 0 {
+	if macSym.audioObjectGetPropertyData(devID, &uidAddr, 0, nil, &uidSize, unsafe.Pointer(&uidRef)) != 0 || uidRef == 0 {
 		return OutputVolumeSnapshot{}, false
 	}
 	defer macSym.cfRelease(uidRef)
@@ -980,7 +1014,7 @@ func (v *darwinVolumeBackend) snapshotDeviceID(devID uint32) (OutputVolumeSnapsh
 	if macSym.audioObjectHasProperty(devID, &muteAddr) {
 		var muted uint32
 		mSize := uint32(unsafe.Sizeof(muted))
-		if macSym.audioObjectGetPropertyData(devID, &muteAddr, 0, 0, &mSize, uintptr(unsafe.Pointer(&muted))) == 0 {
+		if macSym.audioObjectGetPropertyData(devID, &muteAddr, 0, nil, &mSize, unsafe.Pointer(&muted)) == 0 {
 			snap.HasMuted = true
 			snap.Muted = muted != 0
 		}
@@ -994,7 +1028,7 @@ func (v *darwinVolumeBackend) snapshotDeviceID(devID uint32) (OutputVolumeSnapsh
 	if macSym.audioObjectHasProperty(devID, &volAddr) {
 		var val float32
 		vSize := uint32(unsafe.Sizeof(val))
-		if macSym.audioObjectGetPropertyData(devID, &volAddr, 0, 0, &vSize, uintptr(unsafe.Pointer(&val))) == 0 {
+		if macSym.audioObjectGetPropertyData(devID, &volAddr, 0, nil, &vSize, unsafe.Pointer(&val)) == 0 {
 			snap.Values = []OutputVolumeValue{{Element: 0, Value: val}}
 		}
 	} else {
@@ -1009,7 +1043,7 @@ func (v *darwinVolumeBackend) snapshotDeviceID(devID uint32) (OutputVolumeSnapsh
 			}
 			var val float32
 			vSize := uint32(unsafe.Sizeof(val))
-			if macSym.audioObjectGetPropertyData(devID, &chAddr, 0, 0, &vSize, uintptr(unsafe.Pointer(&val))) == 0 {
+			if macSym.audioObjectGetPropertyData(devID, &chAddr, 0, nil, &vSize, unsafe.Pointer(&val)) == 0 {
 				snap.Values = append(snap.Values, OutputVolumeValue{Element: ch, Value: val})
 			}
 		}
@@ -1037,7 +1071,7 @@ func (v *darwinVolumeBackend) Write(desired, expected OutputVolumeSnapshot) (Out
 			return OutputVolumeSnapshot{}, false
 		}
 		val := clamp01(entry.Value)
-		if macSym.audioObjectSetPropertyData(devID, &addr, 0, 0, uint32(unsafe.Sizeof(val)), uintptr(unsafe.Pointer(&val))) != 0 {
+		if macSym.audioObjectSetPropertyData(devID, &addr, 0, nil, uint32(unsafe.Sizeof(val)), unsafe.Pointer(&val)) != 0 {
 			return OutputVolumeSnapshot{}, false
 		}
 	}
