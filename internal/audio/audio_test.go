@@ -109,3 +109,28 @@ func TestMyGoCaptureSlicesExact320SampleFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestIsVirtualLoopbackName(t *testing.T) {
+	virtuals := []string{
+		"BlackHole 2ch",
+		"VB-Audio CABLE Output",
+		"PICO Virtual Microphone",
+		"Virtual Desktop Mic",
+		"CrossDesk Microphone",
+	}
+	for _, name := range virtuals {
+		if !IsVirtualLoopbackName(name) {
+			t.Errorf("expected %q to be detected as virtual loopback mic", name)
+		}
+	}
+	reals := []string{
+		"MacBook Air麦克风",
+		"AirPods Pro",
+		"USB Condenser Microphone",
+	}
+	for _, name := range reals {
+		if IsVirtualLoopbackName(name) {
+			t.Errorf("expected %q to be treated as real mic", name)
+		}
+	}
+}

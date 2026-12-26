@@ -71,7 +71,7 @@ func ListMicrophones() ([]DeviceInfo, error) {
 // when no application is actively routing audio into it.
 func IsVirtualLoopbackName(name string) bool {
 	lower := strings.ToLower(name)
-	for _, kw := range []string{"cable output", "vb-audio", "vb-cable", "voicemeeter", "stereo mix", "立体声混音", "blackhole", "soundflower", "loopback"} {
+	for _, kw := range []string{"cable output", "vb-audio", "vb-cable", "voicemeeter", "stereo mix", "立体声混音", "blackhole", "soundflower", "loopback", "pico virtual", "virtual desktop", "crossdesk"} {
 		if strings.Contains(lower, kw) {
 			return true
 		}

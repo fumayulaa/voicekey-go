@@ -34,6 +34,16 @@ const (
 	cgFlagCmd   uint64 = 0x100000
 	cgFlagFn    uint64 = 0x800000
 
+	// Device-dependent modifier bits (IOKit/hidsystem/IOLLEvent.h) for side-specific release detection.
+	nxDeviceLCtlMask   uint64 = 0x00000001
+	nxDeviceLShiftMask uint64 = 0x00000002
+	nxDeviceRShiftMask uint64 = 0x00000004
+	nxDeviceLCmdMask   uint64 = 0x00000008
+	nxDeviceRCmdMask   uint64 = 0x00000010
+	nxDeviceLAltMask   uint64 = 0x00000020
+	nxDeviceRAltMask   uint64 = 0x00000040
+	nxDeviceRCtlMask   uint64 = 0x00002000
+
 	cgSessionEventTap    uint32 = 1
 	cgHeadInsertEventTap uint32 = 0
 	cgTapOptionDefault   uint32 = 0
@@ -188,7 +198,7 @@ func darwinEventTapTrampoline(proxy uintptr, kind uint32, event uintptr, refcon 
 		if !ok {
 			return event
 		}
-		if flags&macFlagForMod(flag) != 0 {
+		if macModifierKeyPressed(code, flag, flags) {
 			evKind = KeyModifierDown
 		} else {
 			evKind = KeyModifierUp
@@ -321,6 +331,37 @@ func macFlagForMod(m uint8) uint64 {
 	}
 }
 
+func macModifierKeyPressed(code uint32, flag uint8, flags uint64) bool {
+	if flags&macFlagForMod(flag) == 0 {
+		return false
+	}
+	var sideMask, pairMask uint64
+	switch code {
+	case 54:
+		sideMask, pairMask = nxDeviceRCmdMask, nxDeviceLCmdMask|nxDeviceRCmdMask
+	case 55:
+		sideMask, pairMask = nxDeviceLCmdMask, nxDeviceLCmdMask|nxDeviceRCmdMask
+	case 56:
+		sideMask, pairMask = nxDeviceLShiftMask, nxDeviceLShiftMask|nxDeviceRShiftMask
+	case 60:
+		sideMask, pairMask = nxDeviceRShiftMask, nxDeviceLShiftMask|nxDeviceRShiftMask
+	case 58:
+		sideMask, pairMask = nxDeviceLAltMask, nxDeviceLAltMask|nxDeviceRAltMask
+	case 61:
+		sideMask, pairMask = nxDeviceRAltMask, nxDeviceLAltMask|nxDeviceRAltMask
+	case 59:
+		sideMask, pairMask = nxDeviceLCtlMask, nxDeviceLCtlMask|nxDeviceRCtlMask
+	case 62:
+		sideMask, pairMask = nxDeviceRCtlMask, nxDeviceLCtlMask|nxDeviceRCtlMask
+	default:
+		return true
+	}
+	if flags&pairMask != 0 {
+		return flags&sideMask != 0
+	}
+	return true
+}
+
 func utf16UnitsToString(u []uint16) string {
 	out := make([]rune, 0, len(u))
 	for i := 0; i < len(u); i++ {
@@ -339,10 +380,11 @@ type darwinBackend struct {
 	runLoop   uintptr
 	vol       *darwinVolumeBackend
 	clipLease ClipboardLease[[]macPasteboardItemSnap]
+	tapWakeCh chan struct{}
 }
 
 func newPlatformBackend() Backend {
-	return &darwinBackend{vol: &darwinVolumeBackend{}}
+	return &darwinBackend{vol: &darwinVolumeBackend{}, tapWakeCh: make(chan struct{}, 1)}
 }
 
 func (b *darwinBackend) StartHotkeyListener(ctx context.Context, fn HookFunc) error {
@@ -361,16 +403,24 @@ func (b *darwinBackend) StartHotkeyListener(ctx context.Context, fn HookFunc) er
 
 		mask := (uint64(1) << cgEventKeyDown) | (uint64(1) << cgEventKeyUp) | (uint64(1) << cgEventFlagsChanged)
 		var tap uintptr
+		attempts := 0
 		for tap == 0 {
 			if ctx.Err() != nil {
 				return
 			}
 			tap = macSym.cgEventTapCreate(cgSessionEventTap, cgHeadInsertEventTap, cgTapOptionDefault, mask, darwinTapCallbackPtr, 0)
 			if tap == 0 {
+				attempts++
+				wait := 2 * time.Second
+				if attempts > 30 {
+					wait = 10 * time.Second
+				}
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(2 * time.Second):
+				case <-b.tapWakeCh:
+					attempts = 0
+				case <-time.After(wait):
 				}
 			}
 		}
@@ -756,6 +806,10 @@ func (b *darwinBackend) IsAccessibilityGranted() bool {
 }
 
 func (b *darwinBackend) RequestAccessibility() bool {
+	select {
+	case b.tapWakeCh <- struct{}{}:
+	default:
+	}
 	if b.IsAccessibilityGranted() {
 		return true
 	}

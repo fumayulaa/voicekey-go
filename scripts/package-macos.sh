@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-1.0.4}"
+DEFAULT_VERSION="$(sed -n 's/^const AppVersion = "\([^"]*\)"/\1/p' "$ROOT/cmd/voicekey/main.go" | head -n1)"
+VERSION="${VERSION:-${DEFAULT_VERSION:-1.0.7}}"
 BUNDLE_ID="${BUNDLE_ID:-local.ccds.voicekey}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 APP_DIR="$OUT_DIR/VoiceKey.app"
@@ -51,6 +52,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>VoiceKey 需要使用麦克风进行实时语音转写与听写输入。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>VoiceKey 需要辅助功能与事件控制在当前光标位置输入识别文本。</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -74,13 +77,27 @@ if command -v codesign >/dev/null 2>&1; then
     CERT="-"
   fi
   echo "==> Signing VoiceKey.app with identity: $CERT"
-  codesign --force -s "$CERT" "$APP_DIR/Contents/MacOS/vkctl" 2>/dev/null || codesign --force -s - "$APP_DIR/Contents/MacOS/vkctl"
+  if ! codesign --force -s "$CERT" "$APP_DIR/Contents/MacOS/vkctl"; then
+    if [[ "${REQUIRE_SIGNED:-0}" == "1" ]]; then
+      echo "ERROR: codesign failed for vkctl with REQUIRE_SIGNED=1" >&2
+      exit 1
+    fi
+    codesign --force -s - "$APP_DIR/Contents/MacOS/vkctl"
+  fi
   if [[ "$CERT" != "-" ]]; then
-    if ! codesign --force --deep -s "$CERT" "$APP_DIR" 2>/dev/null; then
-      echo "WARN: login.keychain-db locked in non-interactive session; falling back to ad-hoc signature. Run './scripts/package-macos.sh' in local macOS Terminal once to apply persistent ccds-local-sign."
+    if ! codesign --force --deep -s "$CERT" "$APP_DIR"; then
+      if [[ "${REQUIRE_SIGNED:-0}" == "1" ]]; then
+        echo "ERROR: codesign failed for VoiceKey.app with REQUIRE_SIGNED=1 (unlock login.keychain-db in local Terminal)" >&2
+        exit 1
+      fi
+      echo "WARN: persistent signing with $CERT failed (see error above); falling back to ad-hoc signature. Run './scripts/package-macos.sh' in local macOS Terminal once to apply persistent ccds-local-sign." >&2
       codesign --force --deep -s - "$APP_DIR"
     fi
   else
+    if [[ "${REQUIRE_SIGNED:-0}" == "1" ]]; then
+      echo "ERROR: signing identity $CERT not found with REQUIRE_SIGNED=1" >&2
+      exit 1
+    fi
     codesign --force --deep -s - "$APP_DIR"
   fi
   codesign --verify --deep --strict "$APP_DIR"

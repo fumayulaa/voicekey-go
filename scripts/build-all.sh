@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-1.0.4}"
+DEFAULT_VERSION="$(sed -n 's/^const AppVersion = "\([^"]*\)"/\1/p' "$ROOT/cmd/voicekey/main.go" | head -n1)"
+VERSION="${VERSION:-${DEFAULT_VERSION:-1.0.7}}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 mkdir -p "$OUT_DIR"
 
