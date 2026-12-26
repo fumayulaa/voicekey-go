@@ -289,3 +289,175 @@ func TestSensitiveSentinelsNeverLoggedOrLeaked(t *testing.T) {
 		t.Fatalf("expected sanitized crash summary, got %+v", crashRes.Crash)
 	}
 }
+
+func TestNormalizeErrorCodeAndFilterAttrsDefenseInDepth(t *testing.T) {
+	dir := t.TempDir()
+	secret := "REVIEW_FAKE_SECRET_3868"
+	lg := Open(Options{Dir: dir, Debug: true, Build: BuildInfo{Version: "1.0.7", BootID: "b-errnorm", PID: 11}})
+
+	// Simulate caller passing raw provider error directly into error_code without pre-classifying.
+	lg.Info("utterance_done",
+		slog.String("provider", "doubao"),
+		slog.String("error_code", "upstream failed https://api.example/ws?token="+secret),
+	)
+	// Known safe error codes must pass through unchanged.
+	lg.Info("utterance_done",
+		slog.String("provider", "doubao"),
+		slog.String("error_code", "empty_transcript"),
+	)
+	lg.Info("utterance_done",
+		slog.String("provider", "qwen"),
+		slog.String("error_code", "totally-unrecognized-raw-detail-"+secret),
+	)
+	lg.Close(2 * time.Second)
+
+	diskBytes, err := os.ReadFile(filepath.Join(dir, LogFileName))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	res, err := ReadLogs(ReadLogsOptions{Dir: dir, Lines: 50})
+	if err != nil {
+		t.Fatalf("ReadLogs: %v", err)
+	}
+	offlineBytes, _ := json.Marshal(res)
+	combined := string(diskBytes) + "\n" + string(offlineBytes)
+	if strings.Contains(combined, secret) {
+		t.Fatalf("raw error secret leaked into disk or offline logs:\n%s", combined)
+	}
+	if !strings.Contains(string(diskBytes), `"error_code":"empty_transcript"`) {
+		t.Fatalf("expected known error_code preserved, got:\n%s", string(diskBytes))
+	}
+	if !strings.Contains(string(diskBytes), `"error_code":"provider_error"`) {
+		t.Fatalf("expected unknown raw error mapped to provider_error, got:\n%s", string(diskBytes))
+	}
+}
+
+func TestExtractCrashSummarySkipsPanicMessageRepoPathAndRejectsQueryStrings(t *testing.T) {
+	dir := t.TempDir()
+	secret := "REVIEW_FAKE_SECRET_3868"
+	crashPath := filepath.Join(dir, CrashLogName)
+
+	// Boot 1 establishes empty baseline.
+	lg1 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-pan1", PID: 1}})
+	lg1.InspectStartupCrash()
+	lg1.SyncPostRunBaseline()
+	lg1.Close(2 * time.Second)
+
+	// Counterexample from review: panic message itself contains repo path + query token!
+	crashWithSecretPanic := "panic: open github.com/fumayulaa/voicekey-go/doc?token=" + secret + "\n\n" +
+		"goroutine 1 [running]:\n" +
+		"github.com/fumayulaa/voicekey-go/internal/platform.(*darwinBackend).PasteText(0x1, {0x2, 0x3})\n" +
+		"\t/src/voicekey-go/internal/platform/darwin.go:555 +0x24\n"
+	if err := os.WriteFile(crashPath, []byte(crashWithSecretPanic), 0o600); err != nil {
+		t.Fatalf("write crash: %v", err)
+	}
+
+	lg2 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-pan2", PID: 2}})
+	anom := lg2.InspectStartupCrash()
+	if anom.Kind != "previous_crash_detected" || anom.CrashSignal != "panic" {
+		t.Fatalf("expected panic crash detected, got %+v", anom)
+	}
+	wantFrame := "internal/platform.(*darwinBackend).PasteText @ internal/platform/darwin.go:555"
+	if anom.CrashFrame != wantFrame {
+		t.Fatalf("expected clean stack frame %q, got %q", wantFrame, anom.CrashFrame)
+	}
+	lg2.Error("previous_crash_detected",
+		slog.String("crash_signal", anom.CrashSignal),
+		slog.String("crash_frame", anom.CrashFrame),
+	)
+	lg2.Close(2 * time.Second)
+
+	stateBytes, _ := os.ReadFile(filepath.Join(dir, StateFileName))
+	logBytes, _ := os.ReadFile(filepath.Join(dir, LogFileName))
+	crashRes, err := ReadLogs(ReadLogsOptions{Dir: dir, CrashOnly: true})
+	if err != nil {
+		t.Fatalf("ReadLogs --crash: %v", err)
+	}
+	crashJSON, _ := json.Marshal(crashRes)
+	all := string(stateBytes) + "\n" + string(logBytes) + "\n" + string(crashJSON)
+	if strings.Contains(all, secret) || strings.Contains(all, "?token=") {
+		t.Fatalf("panic message secret leaked into state/log/crash summary:\n%s", all)
+	}
+
+	// Malformed panic with repo-looking query string and NO valid stack must yield empty frame.
+	sig, frame := ExtractCrashSummary([]byte("panic: open github.com/fumayulaa/voicekey-go/doc?token=" + secret + "\nnot a valid stack line\n"))
+	if sig != "panic" || frame != "" {
+		t.Fatalf("expected sig=panic frame='', got sig=%q frame=%q", sig, frame)
+	}
+}
+
+func TestLargeCrashDumpOver64KiBAndMultiCrash(t *testing.T) {
+	dir := t.TempDir()
+	crashPath := filepath.Join(dir, CrashLogName)
+
+	// Boot 1 establishes empty baseline.
+	lg1 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-big1", PID: 1}})
+	lg1.InspectStartupCrash()
+	lg1.SyncPostRunBaseline()
+	lg1.Close(2 * time.Second)
+
+	// Build a single SIGSEGV followed by 5,000 trailing goroutine lines (>250 KiB).
+	var b strings.Builder
+	b.WriteString("SIGSEGV: segmentation violation\n")
+	b.WriteString("PC=0x1990ca4a0 m=11 sigcode=2 addr=0x10\n\n")
+	b.WriteString("goroutine 21 [syscall]:\n")
+	b.WriteString("github.com/fumayulaa/voicekey-go/internal/platform.(*darwinBackend).FrontApplication.deferwrap1()\n")
+	b.WriteString("\t/src/voicekey-go/internal/platform/darwin.go:828 +0x24\n\n")
+	for i := 0; i < 5000; i++ {
+		b.WriteString("goroutine 99 [chan receive]:\n")
+		b.WriteString("runtime.gopark(0x0, 0x0, 0x0, 0x0, 0x0)\n")
+		b.WriteString("\t/usr/local/go/src/runtime/proc.go:400 +0x100\n")
+	}
+	if b.Len() <= int(maxCrashReadBytes)*3 {
+		t.Fatalf("expected >192 KiB test dump, got %d", b.Len())
+	}
+	if err := os.WriteFile(crashPath, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write large crash: %v", err)
+	}
+
+	lg2 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-big2", PID: 2}})
+	a2 := lg2.InspectStartupCrash()
+	if a2.Kind != "previous_crash_detected" || a2.CrashSignal != "SIGSEGV" || !strings.Contains(a2.CrashFrame, "darwin.go:828") {
+		t.Fatalf("large crash dump lost signal/frame on startup: %+v", a2)
+	}
+	lg2.SyncPostRunBaseline()
+	lg2.Close(2 * time.Second)
+
+	off1, err := ReadLogs(ReadLogsOptions{Dir: dir, CrashOnly: true})
+	if err != nil {
+		t.Fatalf("ReadLogs --crash: %v", err)
+	}
+	if off1.Crash == nil || off1.Crash.CrashCount != 1 || off1.Crash.LatestSignal != "SIGSEGV" || !strings.Contains(off1.Crash.LatestFrame, "darwin.go:828") {
+		t.Fatalf("offline ReadLogs lost large crash summary: %+v", off1.Crash)
+	}
+
+	// Append a second large crash (panic at PasteText:555 + 2000 trailing lines).
+	var b2 strings.Builder
+	b2.WriteString("\npanic: second crash\n\ngoroutine 7 [running]:\n")
+	b2.WriteString("github.com/fumayulaa/voicekey-go/internal/platform.(*darwinBackend).PasteText(0x1)\n")
+	b2.WriteString("\t/src/voicekey-go/internal/platform/darwin.go:555 +0x24\n")
+	for i := 0; i < 2000; i++ {
+		b2.WriteString("runtime.gopark(0x0, 0x0, 0x0, 0x0, 0x0)\n")
+	}
+	f, err := os.OpenFile(crashPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open crash append: %v", err)
+	}
+	_, _ = f.WriteString(b2.String())
+	_ = f.Close()
+
+	lg3 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", BootID: "b-big3", PID: 3}})
+	a3 := lg3.InspectStartupCrash()
+	if a3.Kind != "previous_crash_detected" || a3.CrashSignal != "panic" || !strings.Contains(a3.CrashFrame, "darwin.go:555") {
+		t.Fatalf("second large crash not extracted accurately: %+v", a3)
+	}
+	lg3.Close(2 * time.Second)
+
+	off2, err := ReadLogs(ReadLogsOptions{Dir: dir, CrashOnly: true})
+	if err != nil {
+		t.Fatalf("ReadLogs --crash #2: %v", err)
+	}
+	if off2.Crash == nil || off2.Crash.CrashCount != 2 || off2.Crash.LatestSignal != "panic" || !strings.Contains(off2.Crash.LatestFrame, "darwin.go:555") {
+		t.Fatalf("multi-crash offline summary mismatch: %+v", off2.Crash)
+	}
+}

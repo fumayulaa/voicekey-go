@@ -175,6 +175,76 @@ var allowedKeys = map[string]struct{}{
 	"clean":              {},
 }
 
+var validErrorCodes = map[string]struct{}{
+	"":                  {},
+	"none":              {},
+	"timeout":           {},
+	"canceled":          {},
+	"clipboard_error":   {},
+	"uipi_blocked":      {},
+	"permission_denied": {},
+	"not_found":         {},
+	"ipc_error":         {},
+	"spawn_failed":      {},
+	"provider_error":    {},
+	"internal_error":    {},
+	"empty_transcript":  {},
+	"focus_changed":     {},
+	"audio_error":       {},
+	"auth_error":        {},
+	"rate_limited":      {},
+	"network_error":     {},
+	"no_provider":       {},
+	"paste_failed":      {},
+	"type_failed":       {},
+}
+
+// NormalizeErrorCode maps an arbitrary error code or raw provider error string
+// into a strict finite enum so unredacted messages, URLs, tokens, or stack text
+// can never enter error_code fields.
+func NormalizeErrorCode(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if _, ok := validErrorCodes[low]; ok {
+		return low
+	}
+	switch {
+	case strings.Contains(low, "empty transcript") || strings.Contains(low, "no speech"):
+		return "empty_transcript"
+	case strings.Contains(low, "focus"):
+		return "focus_changed"
+	case strings.Contains(low, "rich content") || strings.Contains(low, "clipboard"):
+		return "clipboard_error"
+	case strings.Contains(low, "uipi") || strings.Contains(low, "elevat"):
+		return "uipi_blocked"
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline"):
+		return "timeout"
+	case strings.Contains(low, "cancel"):
+		return "canceled"
+	case strings.Contains(low, "401") || strings.Contains(low, "403") || strings.Contains(low, "unauthor") || strings.Contains(low, "auth"):
+		return "auth_error"
+	case strings.Contains(low, "429") || strings.Contains(low, "rate limit") || strings.Contains(low, "quota"):
+		return "rate_limited"
+	case strings.Contains(low, "permission") || strings.Contains(low, "access is denied") || strings.Contains(low, "accessibility"):
+		return "permission_denied"
+	case strings.Contains(low, "audio") || strings.Contains(low, "microphone") || strings.Contains(low, "capture"):
+		return "audio_error"
+	case strings.Contains(low, "ipc") || strings.Contains(low, "socket"):
+		return "ipc_error"
+	case strings.Contains(low, "executable") || strings.Contains(low, "spawn"):
+		return "spawn_failed"
+	case strings.Contains(low, "paste"):
+		return "paste_failed"
+	case strings.Contains(low, "dial") || strings.Contains(low, "dns") || strings.Contains(low, "connection") || strings.Contains(low, "eof") || strings.Contains(low, "network"):
+		return "network_error"
+	default:
+		return "provider_error"
+	}
+}
+
 // ClassifyError maps an arbitrary Go error into a safe, whitelisted error code
 // without exposing raw error strings (which may contain URLs, tokens, or paths).
 func ClassifyError(err error) string {
@@ -194,26 +264,14 @@ func ClassifyError(err error) string {
 		return "not_found"
 	}
 	low := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(low, "rich content") || strings.Contains(low, "clipboard"):
-		return "clipboard_error"
-	case strings.Contains(low, "uipi") || strings.Contains(low, "elevat"):
-		return "uipi_blocked"
-	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline"):
-		return "timeout"
-	case strings.Contains(low, "cancel"):
-		return "canceled"
-	case strings.Contains(low, "permission") || strings.Contains(low, "access is denied") || strings.Contains(low, "accessibility"):
-		return "permission_denied"
-	case strings.Contains(low, "ipc") || strings.Contains(low, "socket") || strings.Contains(low, "dial"):
-		return "ipc_error"
-	case strings.Contains(low, "executable") || strings.Contains(low, "no such file") || strings.Contains(low, "spawn"):
+	if strings.Contains(low, "no such file") || strings.Contains(low, "executable") || strings.Contains(low, "spawn") {
 		return "spawn_failed"
-	case strings.Contains(low, "provider") || strings.Contains(low, "websocket") || strings.Contains(low, "http") || strings.Contains(low, "empty transcript"):
-		return "provider_error"
-	default:
+	}
+	code := NormalizeErrorCode(err.Error())
+	if code == "" {
 		return "internal_error"
 	}
+	return code
 }
 
 type logEntry struct {
@@ -612,16 +670,16 @@ func (l *Logger) InspectStartupCrash() StartupAnomaly {
 
 	hasNewCrash := false
 	var deltaBytes int64
-	var delta []byte
+	var crashScanOffset int64
 	if curSize > prev.CrashSize {
 		hasNewCrash = true
 		deltaBytes = curSize - prev.CrashSize
-		delta = readFileRangeBounded(l.crashPath, prev.CrashSize, curSize, maxCrashReadBytes)
+		crashScanOffset = prev.CrashSize
 	} else if curSize > 0 && (curSize < prev.CrashSize || curMtime != prev.CrashMtimeNS) && curHash != prev.CrashTailHash {
 		// crash.log was truncated/rotated and new crash content was written.
 		hasNewCrash = true
 		deltaBytes = curSize
-		delta = readFileRangeBounded(l.crashPath, 0, curSize, maxCrashReadBytes)
+		crashScanOffset = 0
 	}
 
 	lastAbnormal := prev.LastAbnormalExit
@@ -630,7 +688,7 @@ func (l *Logger) InspectStartupCrash() StartupAnomaly {
 	lastCrashFrame := prev.LastCrashFrame
 
 	if hasNewCrash {
-		sig, frame := ExtractCrashSummary(delta)
+		_, sig, frame := scanLatestCrashInFile(l.crashPath, crashScanOffset)
 		anomaly.Kind = "previous_crash_detected"
 		anomaly.CrashBytes = deltaBytes
 		anomaly.CrashSignal = sig
@@ -638,8 +696,12 @@ func (l *Logger) InspectStartupCrash() StartupAnomaly {
 		anomaly.DetectedAt = nowStr
 		lastAbnormal = "previous_crash_detected"
 		lastAbnormalAt = nowStr
-		lastCrashSig = sig
-		lastCrashFrame = frame
+		if sig != "" && sig != "unknown" {
+			lastCrashSig = sig
+		}
+		if frame != "" {
+			lastCrashFrame = frame
+		}
 	} else if !prev.CleanShutdown {
 		anomaly.Kind = "unclean_exit"
 		anomaly.DetectedAt = nowStr
@@ -703,7 +765,7 @@ func (l *Logger) RecordQuitIntent(source string) {
 		src = "unknown"
 	}
 	l.stateMu.Lock()
-	if l.quitIntent == "" || src != "before_quit" {
+	if l.quitIntent == "" || (src != "before_quit" && !(l.quitIntent == "ipc_restart" && src == "ipc_quit")) {
 		l.quitIntent = src
 	}
 	l.state.QuitSource = l.quitIntent
@@ -768,62 +830,138 @@ func (l *Logger) MarkCleanShutdown(fallbackSource string, uptime time.Duration, 
 }
 
 var (
-	reCrashHeader = regexp.MustCompile(`^(SIG[A-Z0-9]+|fatal error|panic):?`)
-	reVKFunc      = regexp.MustCompile(`github\.com/[^/\s]+/voicekey-go/([^\s(]+)`)
-	reVKFileLine  = regexp.MustCompile(`voicekey-go/([^\s:]+:\d+)`)
+	reCrashHeader = regexp.MustCompile(`^(SIG[A-Z0-9]+|fatal error|panic):`)
+	// Strict Go runtime stack function line at column 0 (no spaces/tabs, no query strings/args).
+	reVKStackFunc = regexp.MustCompile(`^github\.com/[A-Za-z0-9._-]+/voicekey-go/([A-Za-z0-9_./*()[\]-]+)\(`)
+	// Strict Go runtime source file line indented by a single tab, ending in .go:<line>.
+	reVKStackFile = regexp.MustCompile(`^\t[^\t\r\n?&= ]*voicekey-go/([A-Za-z0-9_./-]+\.go:\d+)(?:\s|$)`)
 )
 
 // ExtractCrashSummary extracts ONLY a sanitized signal/fatal classification and
-// first voicekey-go symbol/file:line from raw crash.log bytes. It never returns
-// arbitrary stack arguments, pointers, user text, or environment values.
+// first confirmed voicekey-go stack frame (symbol + .go:line) from a crash dump.
+// It skips panic/fatal message lines completely and rejects query strings,
+// arguments, and non-stack text so secrets in panic messages can never leak.
 func ExtractCrashSummary(raw []byte) (signalKind string, topFrame string) {
 	if len(raw) == 0 {
 		return "unknown", ""
 	}
 	lines := strings.Split(string(raw), "\n")
 	// Scan from the last crash header forward so multi-crash slices summarize the newest crash.
-	start := 0
+	start := -1
 	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if reCrashHeader.MatchString(line) {
+		line := strings.TrimRight(lines[i], "\r")
+		if m := reCrashHeader.FindStringSubmatch(line); len(m) >= 2 {
 			start = i
+			signalKind = m[1]
 			break
 		}
 	}
+	if start < 0 {
+		return "unknown", ""
+	}
+	// Never match stack symbols on the header/panic message line itself; start at start+1.
 	var funcSym, fileLine string
-	for i := start; i < len(lines) && i < start+80; i++ {
-		line := strings.TrimSpace(lines[i])
-		if signalKind == "" {
-			if m := reCrashHeader.FindStringSubmatch(line); len(m) >= 2 {
-				signalKind = m[1]
-			}
+	limit := start + 120
+	if limit > len(lines) {
+		limit = len(lines)
+	}
+	for i := start + 1; i < limit; i++ {
+		rawLine := strings.TrimRight(lines[i], "\r")
+		if rawLine == "" {
+			continue
 		}
-		if funcSym == "" {
-			if m := reVKFunc.FindStringSubmatch(line); len(m) >= 2 {
-				funcSym = m[1]
+		if reCrashHeader.MatchString(rawLine) {
+			break
+		}
+		// Match strictly paired Go stack lines: column-0 symbol line followed by tab-indented .go:line.
+		if m := reVKStackFunc.FindStringSubmatch(rawLine); len(m) >= 2 {
+			candFunc := m[1]
+			if i+1 < limit {
+				nextLine := strings.TrimRight(lines[i+1], "\r")
+				if fm := reVKStackFile.FindStringSubmatch(nextLine); len(fm) >= 2 {
+					funcSym = candFunc
+					fileLine = fm[1]
+					break
+				}
 			}
+			continue
 		}
 		if fileLine == "" {
-			if m := reVKFileLine.FindStringSubmatch(line); len(m) >= 2 {
-				fileLine = m[1]
+			if fm := reVKStackFile.FindStringSubmatch(rawLine); len(fm) >= 2 {
+				fileLine = fm[1]
+				break
 			}
 		}
-		if signalKind != "" && funcSym != "" && fileLine != "" {
-			break
-		}
-	}
-	if signalKind == "" {
-		signalKind = "unknown"
 	}
 	switch {
 	case funcSym != "" && fileLine != "":
 		topFrame = sanitizeString(funcSym + " @ " + fileLine)
 	case fileLine != "":
 		topFrame = sanitizeString(fileLine)
-	case funcSym != "":
-		topFrame = sanitizeString(funcSym)
+	default:
+		topFrame = ""
 	}
 	return sanitizeString(signalKind), topFrame
+}
+
+// scanLatestCrashInFile scans forward from fromOffset (bounded) to locate the
+// byte offset of the last crash header, then reads forward (<= 16 KiB) from
+// that header so very large (>64 KiB) goroutine dumps never lose the crash header.
+func scanLatestCrashInFile(path string, fromOffset int64) (count int, sig string, frame string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "unknown", ""
+	}
+	defer f.Close()
+	if fromOffset > 0 {
+		if _, err := f.Seek(fromOffset, io.SeekStart); err != nil {
+			return 0, "unknown", ""
+		}
+	}
+	const maxScanBytes int64 = 4 * 1024 * 1024
+	const forwardExtractBytes int64 = 16 * 1024
+
+	br := bufio.NewReaderSize(io.LimitReader(f, maxScanBytes), 32*1024)
+	offset := fromOffset
+	lastHeaderOffset := int64(-1)
+	for {
+		line, readErr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimRight(line, "\r\n")
+			if reCrashHeader.Match(trimmed) {
+				count++
+				lastHeaderOffset = offset
+			}
+			offset += int64(len(line))
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	if lastHeaderOffset < 0 {
+		// Fallback: read forward from fromOffset if crash text lacked standard header.
+		chunk := readForwardBounded(path, fromOffset, forwardExtractBytes)
+		s, fr := ExtractCrashSummary(chunk)
+		return count, s, fr
+	}
+	chunk := readForwardBounded(path, lastHeaderOffset, forwardExtractBytes)
+	s, fr := ExtractCrashSummary(chunk)
+	return count, s, fr
+}
+
+func readForwardBounded(path string, start, maxBytes int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return nil
+		}
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, maxBytes))
+	return b
 }
 
 // ReadLogsOptions controls offline log & crash summary retrieval.
@@ -948,26 +1086,13 @@ func buildCrashSummaryReport(crashPath, statePath string) *CrashSummaryReport {
 	if info.Size() == 0 {
 		return rep
 	}
-	// Count crash headers with bounded scan (<= 2 MiB) and summarize latest tail (<= 64 KiB).
-	if f, err := os.Open(crashPath); err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(io.LimitReader(f, maxOfflineBytes))
-		sc.Buffer(make([]byte, 0, 8192), 256*1024)
-		for sc.Scan() {
-			if reCrashHeader.MatchString(strings.TrimSpace(sc.Text())) {
-				rep.CrashCount++
-			}
-		}
+	count, sig, frame := scanLatestCrashInFile(crashPath, 0)
+	rep.CrashCount = count
+	if sig != "" && sig != "unknown" {
+		rep.LatestSignal = sig
 	}
-	tail, err := readTailBounded(crashPath, maxCrashReadBytes)
-	if err == nil && len(tail) > 0 {
-		sig, frame := ExtractCrashSummary(tail)
-		if sig != "" {
-			rep.LatestSignal = sig
-		}
-		if frame != "" {
-			rep.LatestFrame = frame
-		}
+	if frame != "" {
+		rep.LatestFrame = frame
 	}
 	return rep
 }
@@ -996,7 +1121,13 @@ func filterAttrs(attrs []slog.Attr) []slog.Attr {
 		}
 		switch a.Value.Kind() {
 		case slog.KindString:
-			out = append(out, slog.String(a.Key, sanitizeString(a.Value.String())))
+			val := a.Value.String()
+			if a.Key == "error_code" {
+				val = NormalizeErrorCode(val)
+			} else {
+				val = sanitizeString(val)
+			}
+			out = append(out, slog.String(a.Key, val))
 		case slog.KindInt64, slog.KindUint64, slog.KindBool, slog.KindFloat64, slog.KindDuration:
 			out = append(out, a)
 		default:

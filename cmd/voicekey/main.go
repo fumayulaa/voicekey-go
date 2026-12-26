@@ -72,6 +72,22 @@ func startReplacementProcess(exe string, args []string) error {
 	return cmd.Start()
 }
 
+func logUtteranceOutcome(appLog *applog.Logger, out controller.UtteranceOutcome) {
+	if appLog == nil {
+		return
+	}
+	appLog.Info("utterance_done",
+		slog.String("mode", out.Mode.String()),
+		slog.String("outcome", out.Status),
+		slog.String("provider", out.ProviderID),
+		slog.String("app_name", out.TargetApp),
+		slog.Int64("duration_ms", out.DurationMS),
+		slog.Int64("latency_ms", out.LatencyMS),
+		slog.Int("char_count", len([]rune(out.Text))),
+		slog.String("error_code", applog.NormalizeErrorCode(out.ErrorCode)),
+	)
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -954,6 +970,26 @@ func runDesktopApp(args []string) error {
 				if !plan.Accepted {
 					return
 				}
+				if plan.VisChanged || plan.PendingChanged {
+					stage := "idle"
+					switch {
+					case snap.PendingConfirm:
+						stage = "pending_confirm"
+					case snap.Recording:
+						stage = "recording"
+					case snap.Processing:
+						stage = "stopping"
+					case snap.Err != "":
+						stage = "error_toast"
+					}
+					appLog.Info("hud_transition",
+						slog.String("mode", snap.Mode.String()),
+						slog.String("stage", stage),
+						slog.Bool("focus_changed", snap.PendingConfirm),
+						slog.Int("char_count", len([]rune(snap.Text))),
+						slog.String("error_code", applog.NormalizeErrorCode(snap.Err)),
+					)
+				}
 				syncHotkeyPicking()
 				if (plan.VisChanged || plan.PendingChanged) && syncFloatPillFn != nil {
 					syncFloatPillFn()
@@ -1005,6 +1041,16 @@ func runDesktopApp(args []string) error {
 				plan := overlayCoord.OnPick(snap)
 				if !plan.Accepted {
 					return
+				}
+				if plan.VisChanged {
+					stage := "hidden"
+					if plan.Show {
+						stage = "visible"
+					}
+					appLog.Info("pick_transition",
+						slog.String("stage", stage),
+						slog.Int("providers", len(snap.Rows)),
+					)
 				}
 				syncHotkeyPicking()
 				if plan.VisChanged && syncFloatPillFn != nil {
@@ -1059,16 +1105,7 @@ func runDesktopApp(args []string) error {
 				})
 			},
 			OnUtterance: func(out controller.UtteranceOutcome) {
-				appLog.Info("utterance_done",
-					slog.String("mode", out.Mode.String()),
-					slog.String("outcome", out.Status),
-					slog.String("provider", out.ProviderID),
-					slog.String("app_name", out.TargetApp),
-					slog.Int64("duration_ms", out.DurationMS),
-					slog.Int64("latency_ms", out.LatencyMS),
-					slog.Int("char_count", len([]rune(out.Text))),
-					slog.String("error_code", out.ErrorCode),
-				)
+				logUtteranceOutcome(appLog, out)
 				if strings.TrimSpace(out.Text) != "" {
 					recentPlain.Add(out.Text, out.Status)
 					if rebuildTrayFn != nil {
@@ -1588,7 +1625,6 @@ func runDesktopApp(args []string) error {
 		appLog.SyncPostRunBaseline()
 		appLog.Info("app_ready",
 			slog.Bool("accessibility", backend.IsAccessibilityGranted()),
-			slog.Bool("hook_installed", platform.IsHotkeyHookActive()),
 		)
 		_ = mygo.App.RegisterURLScheme("voicekey")
 
@@ -2446,6 +2482,24 @@ func runDesktopApp(args []string) error {
 			if err := backend.StartHotkeyListener(appCtx, hm.Handle); err != nil {
 				appLog.Error("hotkey_listener_error", slog.String("error_code", applog.ClassifyError(err)))
 			}
+		}()
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if platform.IsHotkeyHookActive() {
+					appLog.Info("hotkey_listener_ready", slog.Bool("hook_installed", true))
+					return
+				}
+				select {
+				case <-appCtx.Done():
+					return
+				case <-time.After(150 * time.Millisecond):
+				}
+			}
+			appLog.Warn("hotkey_listener_ready",
+				slog.Bool("hook_installed", platform.IsHotkeyHookActive()),
+				slog.Bool("accessibility", backend.IsAccessibilityGranted()),
+			)
 		}()
 
 		if dl := extractDeepLinkArg(args); dl != "" {
