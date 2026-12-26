@@ -404,17 +404,23 @@ type volumeCmd struct {
 
 // OutputVolumeDucker runs DuckState on a dedicated worker goroutine so all
 // CoreAudio/WASAPI/PulseAudio calls are serialized without blocking recording.
+// Commands are coalesced under a mutex with a 1-buffered wakeup signal so
+// SetActive(false) / restore requests can never be silently dropped.
 type OutputVolumeDucker struct {
-	cmdCh chan volumeCmd
-	done  chan struct{}
-	once  sync.Once
+	mu              sync.Mutex
+	hasPending      bool
+	pendingCmd      volumeCmd
+	shutdownPending bool
+	notifyCh        chan struct{}
+	done            chan struct{}
+	once            sync.Once
 }
 
 // NewOutputVolumeDucker starts a background volume ducking worker.
 func NewOutputVolumeDucker(backend VolumeBackend, initialFraction float32) *OutputVolumeDucker {
 	d := &OutputVolumeDucker{
-		cmdCh: make(chan volumeCmd, 32),
-		done:  make(chan struct{}),
+		notifyCh: make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 	if backend == nil {
 		close(d.done)
@@ -423,39 +429,57 @@ func NewOutputVolumeDucker(backend VolumeBackend, initialFraction float32) *Outp
 	go func() {
 		defer close(d.done)
 		state := NewDuckState(initialFraction)
+		drainAndApply := func() bool {
+			d.mu.Lock()
+			if d.shutdownPending {
+				d.mu.Unlock()
+				state.Shutdown(backend)
+				return false
+			}
+			has := d.hasPending
+			cmd := d.pendingCmd
+			d.hasPending = false
+			d.mu.Unlock()
+			if has {
+				applyVolumeCmd(state, cmd)
+			}
+			state.Tick(backend)
+			return true
+		}
 		for {
 			if state.Quiescent() {
-				cmd, ok := <-d.cmdCh
-				if !ok || cmd.kind == cmdShutdown {
-					state.Shutdown(backend)
+				<-d.notifyCh
+				if !drainAndApply() {
 					return
 				}
-				applyVolumeCmd(state, cmd)
-				state.Tick(backend)
 				continue
 			}
 
 			timer := time.NewTimer(state.NextWait())
 			select {
-			case cmd, ok := <-d.cmdCh:
+			case <-d.notifyCh:
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
 					default:
 					}
 				}
-				if !ok || cmd.kind == cmdShutdown {
-					state.Shutdown(backend)
+				if !drainAndApply() {
 					return
 				}
-				applyVolumeCmd(state, cmd)
-				state.Tick(backend)
 			case <-timer.C:
 				state.Tick(backend)
 			}
 		}
 	}()
 	return d
+}
+
+func (d *OutputVolumeDucker) signal() {
+	select {
+	case d.notifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func applyVolumeCmd(state *DuckState, cmd volumeCmd) {
@@ -467,15 +491,24 @@ func applyVolumeCmd(state *DuckState, cmd volumeCmd) {
 	}
 }
 
-// SetActive toggles volume ducking asynchronously.
+// SetActive toggles volume ducking asynchronously without dropping updates.
 func (d *OutputVolumeDucker) SetActive(active bool) {
 	if d == nil {
 		return
 	}
-	select {
-	case d.cmdCh <- volumeCmd{kind: cmdSetActive, active: active}:
-	default:
+	d.mu.Lock()
+	if d.shutdownPending {
+		d.mu.Unlock()
+		return
 	}
+	if d.hasPending && d.pendingCmd.kind == cmdConfigure {
+		d.pendingCmd.active = active
+	} else {
+		d.pendingCmd = volumeCmd{kind: cmdSetActive, active: active}
+		d.hasPending = true
+	}
+	d.mu.Unlock()
+	d.signal()
 }
 
 // Configure updates active state and retained volume fraction asynchronously.
@@ -483,10 +516,15 @@ func (d *OutputVolumeDucker) Configure(active bool, fraction float32) {
 	if d == nil {
 		return
 	}
-	select {
-	case d.cmdCh <- volumeCmd{kind: cmdConfigure, active: active, fraction: fraction}:
-	default:
+	d.mu.Lock()
+	if d.shutdownPending {
+		d.mu.Unlock()
+		return
 	}
+	d.pendingCmd = volumeCmd{kind: cmdConfigure, active: active, fraction: fraction}
+	d.hasPending = true
+	d.mu.Unlock()
+	d.signal()
 }
 
 // Shutdown restores volume immediately if owned and waits for worker exit.
@@ -495,11 +533,10 @@ func (d *OutputVolumeDucker) Shutdown() {
 		return
 	}
 	d.once.Do(func() {
-		select {
-		case d.cmdCh <- volumeCmd{kind: cmdShutdown}:
-		default:
-			close(d.cmdCh)
-		}
+		d.mu.Lock()
+		d.shutdownPending = true
+		d.mu.Unlock()
+		d.signal()
 		<-d.done
 	})
 }

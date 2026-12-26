@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -10,18 +11,26 @@ import (
 
 // TrayCallbacks handles system tray menu actions.
 type TrayCallbacks struct {
-	OnSelectChannel func(id string)
-	OnSelectMic     func(deviceID, deviceName string)
-	AlwaysShowFloat bool
-	OnToggleFloat   func(show bool)
-	OnTogglePause   func(paused bool)
-	OnReload        func()
-	OnOpenSettings  func()
-	OnQuit          func()
+	OnSelectChannel      func(id string)
+	OnSelectMic          func(deviceID, deviceName string)
+	AlwaysShowFloat      bool
+	OnToggleFloat        func(show bool)
+	OnResetFloatPos      func()
+	CanCancel            bool
+	OnCancelSession      func()
+	LastTranscript       string
+	OnCopyLastTranscript func()
+	HookMissing          bool
+	OnOpenOnboarding     func()
+	OnTogglePause        func(paused bool)
+	OnReload             func()
+	OnOpenSettings       func()
+	OnQuit               func()
 }
 
 // BuildTrayMenu constructs the tray menu with status line, engine/plugin/group
-// radio selector, quick microphone submenu, pause toggle, reload, settings, and quit.
+// radio selector, quick microphone submenu, float/cancel/copy actions, pause toggle,
+// reload, settings, and quit.
 func BuildTrayMenu(
 	statusLine string,
 	channels []vktypes.ChannelInfo,
@@ -31,9 +40,29 @@ func BuildTrayMenu(
 	paused bool,
 	cb TrayCallbacks,
 ) *mygo.Menu {
+	statusItem := &mygo.MenuItem{Label: statusLine, Disabled: true}
+	if cb.HookMissing && cb.OnOpenOnboarding != nil {
+		statusItem = &mygo.MenuItem{
+			Label: statusLine,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				cb.OnOpenOnboarding()
+			},
+		}
+	}
 	items := []*mygo.MenuItem{
-		{Label: statusLine, Disabled: true},
+		statusItem,
 		{Type: mygo.MenuItemSeparator},
+	}
+	if cb.CanCancel && cb.OnCancelSession != nil {
+		items = append(items,
+			&mygo.MenuItem{
+				Label: "取消当前识别",
+				Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+					cb.OnCancelSession()
+				},
+			},
+			&mygo.MenuItem{Type: mygo.MenuItemSeparator},
+		)
 	}
 	for _, ch := range channels {
 		c := ch
@@ -107,6 +136,26 @@ func BuildTrayMenu(
 				}
 			},
 		},
+	)
+	if cb.OnResetFloatPos != nil {
+		items = append(items, &mygo.MenuItem{
+			Label: "重置悬浮胶囊位置",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				cb.OnResetFloatPos()
+			},
+		})
+	}
+	if cb.OnCopyLastTranscript != nil {
+		lastTrim := strings.TrimSpace(cb.LastTranscript)
+		items = append(items, &mygo.MenuItem{
+			Label:    "复制上次识别结果",
+			Disabled: lastTrim == "",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				cb.OnCopyLastTranscript()
+			},
+		})
+	}
+	items = append(items,
 		&mygo.MenuItem{
 			Label:   "暂停监听",
 			Type:    mygo.MenuItemCheckbox,
@@ -160,14 +209,22 @@ func NewAppTray(
 	return mygo.NewTray(mygo.TrayOptions{
 		ID:             "do.j3.voicekey.tray",
 		Icon:           iconPNG,
-		IconIsTemplate: true,
-		ToolTip:        TrayToolTip(paused),
+		IconIsTemplate: runtime.GOOS == "darwin",
+		ToolTip:        TrayToolTipWithHook(paused, !cb.HookMissing),
 		Menu:           BuildTrayMenu(statusLine, channels, activeID, mics, activeMicID, paused, cb),
 	})
 }
 
 // TrayToolTip returns a status-aware system tray tooltip string.
 func TrayToolTip(paused bool) string {
+	return TrayToolTipWithHook(paused, true)
+}
+
+// TrayToolTipWithHook returns a status-aware tooltip that surfaces missing global hotkey permission.
+func TrayToolTipWithHook(paused, hookActive bool) string {
+	if !hookActive {
+		return "VoiceKey · ⚠ 辅助功能未授权"
+	}
 	if paused {
 		return "VoiceKey · 已暂停"
 	}

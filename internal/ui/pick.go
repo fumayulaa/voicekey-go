@@ -414,20 +414,42 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 								}).Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(hudTextMain), s.SingleLine(true)))
 							})
 
-							ui.Box().
-								Style(s.Of(s.NoShrink(true), s.PaddingX(9), s.PaddingY(4), s.Radius(8), s.Background(pickBadgeBg))).
-								Children(func() {
-									ui.Text(func() string {
-										switch state.Jev.Get() {
-										case controller.JevBusy:
-											return "Jev 择优中..."
-										case controller.JevFailed:
-											return "Jev 已跳过"
-										default:
-											return "1-9 选行"
+							ui.Row().Style(s.Of(s.NoShrink(true), s.Gap(6), s.Align(s.Center))).Children(func() {
+								ui.Box().
+									Style(s.Of(s.NoShrink(true), s.PaddingX(9), s.PaddingY(4), s.Radius(8), s.Background(pickBadgeBg))).
+									Children(func() {
+										ui.Text(func() string {
+											switch state.Jev.Get() {
+											case controller.JevBusy:
+												return "Jev 择优中..."
+											case controller.JevFailed:
+												return "Jev 已跳过"
+											default:
+												return "1-9 选行"
+											}
+										}).Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pickBadgeText), s.SingleLine(true)))
+									})
+								ui.Box().
+									Style(s.Of(
+										s.Width(24),
+										s.Height(24),
+										s.NoShrink(true),
+										s.Radius(12),
+										s.Background(hudBtnMuted),
+										s.Cursor(s.CursorPointer),
+										s.Hover(s.Background(hudBtnHover)),
+									)).
+									OnClick(func() {
+										if onCancel != nil {
+											onCancel()
 										}
-									}).Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pickBadgeText), s.SingleLine(true)))
-								})
+									}).
+									Children(func() {
+										ui.Row().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center))).Children(func() {
+											ui.Text("×").Style(s.Of(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(hudBtnTextMute), s.SingleLine(true)))
+										})
+									})
+							})
 						})
 
 					// Candidate rows (scroll-safe when 6+ channels so nothing clips off-screen).

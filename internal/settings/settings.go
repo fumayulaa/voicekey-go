@@ -138,6 +138,8 @@ type Settings struct {
 	Autostart                bool            `json:"autostart"`
 	Theme                    string          `json:"theme"`
 	AlwaysShowFloat          bool            `json:"alwaysShowFloat"`
+	FloatX                   *int            `json:"floatX,omitempty"`
+	FloatY                   *int            `json:"floatY,omitempty"`
 	LowerSystemVolume        bool            `json:"lowerSystemVolume"`
 	LowerSystemVolumePercent int             `json:"lowerSystemVolumePercent"`
 	Onboarded                bool            `json:"onboarded"`

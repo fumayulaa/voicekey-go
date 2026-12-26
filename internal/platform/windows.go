@@ -557,11 +557,7 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 	}
 
 	go func() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(PasteRestoreDelay):
-		}
+		time.Sleep(PasteRestoreDelay)
 		_ = b.clipLease.CompleteRestore(leaseGen, writeSeq, func(expectedSeq uint64, orig []winClipboardEntry) error {
 			return runOnWinClipboardThread(func(hwnd uintptr) error {
 				return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)

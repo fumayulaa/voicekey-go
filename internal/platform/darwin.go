@@ -595,11 +595,7 @@ func (b *darwinBackend) PasteText(ctx context.Context, text string) error {
 	}
 
 	go func() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(PasteRestoreDelay):
-		}
+		time.Sleep(PasteRestoreDelay)
 		_ = b.clipLease.CompleteRestore(leaseGen, afterWrite, func(expected uint64, orig []macPasteboardItemSnap) error {
 			restorePool := macSym.objcAutoreleasePoolPsh()
 			defer macSym.objcAutoreleasePoolPop(restorePool)

@@ -419,6 +419,9 @@ func (g *GroupProvider) StartSession(ctx context.Context, sessionID string, onEv
 	}
 	var lastErr error
 	for _, id := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		p, ok := g.reg.Get(id)
 		if !ok {
 			continue
@@ -441,6 +444,9 @@ func (g *GroupProvider) StartSession(ctx context.Context, sessionID string, onEv
 		sess, err := p.StartSession(ctx, sessionID, wrappedOnEvent)
 		if err == nil {
 			return sess, nil
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return nil, err
 		}
 		g.reg.RecordFailure(id, true, g.gs.spec.BaseCooldown, g.gs.spec.MaxCooldown)
 		lastErr = err

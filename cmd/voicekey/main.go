@@ -434,10 +434,11 @@ func buildControllerSettings(cfg settings.Settings) controller.Settings {
 		StreamTyping:        cfg.Streaming,
 		LiveTextDisabled:    !cfg.LiveText,
 		SilenceStopDisabled: !cfg.SilenceStop,
-		StripPunctuation:    cfg.StripPunctuation,
-		AddTrailingSpace:    cfg.AddTrailingSpace,
-		FocusChangeAction:   cfg.FocusChangeAction,
-		PostSpeechSilence:   time.Duration(cfg.Silence * float64(time.Second)),
+		StripPunctuation:        cfg.StripPunctuation,
+		AddTrailingSpace:        cfg.AddTrailingSpace,
+		FocusChangeAction:       cfg.FocusChangeAction,
+		ForcePasteWithoutTarget: cfg.ForcePasteWithoutTarget,
+		PostSpeechSilence:       time.Duration(cfg.Silence * float64(time.Second)),
 		FramePace:           0,
 		ToastDuration:       2200 * time.Millisecond,
 		VolumeDuckEnabled:   cfg.LowerSystemVolume,
@@ -447,11 +448,42 @@ func buildControllerSettings(cfg settings.Settings) controller.Settings {
 	}
 }
 
-func trayStatusHeading(cfg settings.Settings, paused bool) string {
+func trayStatusHeading(cfg settings.Settings, paused, hookActive bool) string {
+	if !hookActive {
+		return "⚠ 辅助功能未授权 · 点击前往设置"
+	}
 	if paused {
 		return "已暂停监听"
 	}
 	return fmt.Sprintf("长按 %s 或点按 %s 说话", cfg.HoldDisplayName(), cfg.TapDisplayName())
+}
+
+func copyTextToClipboard(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("pbcopy")
+	case "windows":
+		cmd = exec.Command("clip")
+	default:
+		if os.Getenv("WAYLAND_DISPLAY") != "" {
+			if _, err := exec.LookPath("wl-copy"); err == nil {
+				cmd = exec.Command("wl-copy")
+			}
+		}
+		if cmd == nil {
+			if _, err := exec.LookPath("xclip"); err == nil {
+				cmd = exec.Command("xclip", "-selection", "clipboard")
+			} else {
+				cmd = exec.Command("xsel", "--clipboard", "--input")
+			}
+		}
+	}
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run()
 }
 
 func runDesktopApp(args []string) error {
@@ -642,6 +674,7 @@ func runDesktopApp(args []string) error {
 	var soundMu sync.Mutex
 
 	hudState := vkui.NewHudState()
+	hudState.Theme.Set(cfg.Theme)
 	pickState := vkui.NewPickState()
 	settingsState := vkui.NewSettingsState()
 	settingsState.PermGranted.Set(backend.IsAccessibilityGranted())
@@ -655,6 +688,7 @@ func runDesktopApp(args []string) error {
 	settingsState.SoundEnabled.Set(cfg.SoundEnabled)
 	settingsState.VolumeDucking.Set(cfg.LowerSystemVolume)
 	settingsState.VolumeReduction.Set(float64(cfg.LowerSystemVolumePercent))
+	settingsState.PasteFallback.Set(cfg.ForcePasteWithoutTarget)
 	settingsState.StripPunctuation.Set(cfg.StripPunctuation)
 	settingsState.AddTrailing.Set(cfg.AddTrailingSpace)
 	settingsState.FocusChangeAction.Set(cfg.FocusChangeAction)
@@ -718,7 +752,8 @@ func runDesktopApp(args []string) error {
 	var hm *platform.HotkeyMachine
 	var stateMu sync.Mutex
 	var pickActive, hudActive, hudPending, compareActive bool
-	var hudShownOnce, pickShownOnce, floatShownOnce bool
+	var hudShownOnce, pickShownOnce bool
+	var floatShownOnce atomic.Bool
 	var lastPickRowCount int
 	var lastPickCaret platform.CaretRect
 	var lastPickHasCaret bool
@@ -778,22 +813,38 @@ func runDesktopApp(args []string) error {
 			OnHud: func(snap controller.HudSnapshot) {
 				showHud := snap.Mode == controller.ModeSingle || snap.PendingConfirm || snap.Err != ""
 				stateMu.Lock()
+				wasActive := hudActive
+				wasPending := hudPending
 				hudPending = snap.PendingConfirm
 				hudActive = snap.Mode == controller.ModeSingle
 				stateMu.Unlock()
 				syncHotkeyPicking()
-				if syncFloatPillFn != nil {
+				if (wasActive != showHud || wasPending != snap.PendingConfirm) && syncFloatPillFn != nil {
 					syncFloatPillFn()
+				}
+				if wasActive != showHud && rebuildTrayFn != nil {
+					mygo.RunOnMain(rebuildTrayFn)
 				}
 				if hudWin == nil {
 					return
 				}
+				interactive := snap.PendingConfirm || snap.Recording || snap.Processing
 				hudWin.Update(func() {
 					hudState.Apply(snap)
-					hudWin.SetIgnoreMouseEvents(!snap.PendingConfirm)
+					hudWin.SetIgnoreMouseEvents(!interactive)
 					if showHud {
 						if !hudShownOnce || !hudWin.IsVisible() {
-							vkui.PositionHudWindow(hudWin)
+							var anchor *mygo.Rectangle
+							cfgMu.Lock()
+							useFloatAnchor := cfg.AlwaysShowFloat
+							cfgMu.Unlock()
+							if useFloatAnchor && floatWin != nil {
+								b := floatWin.Bounds()
+								if b.Width > 0 && b.Height > 0 {
+									anchor = &b
+								}
+							}
+							vkui.PositionHudWindowNear(hudWin, anchor)
 							hudShownOnce = true
 						}
 						hudWin.ShowInactive()
@@ -933,6 +984,9 @@ func runDesktopApp(args []string) error {
 	hudState.OnDismissPending = func() {
 		ctl.DismissPendingCommit()
 	}
+	hudState.OnCancel = func() {
+		ctl.CancelSession()
+	}
 
 	applyAndSaveSettings := func(mut func(*settings.Settings)) {
 		cfgMu.Lock()
@@ -951,6 +1005,9 @@ func runDesktopApp(args []string) error {
 		ctl.UpdateSettings(buildControllerSettings(snapCfg))
 		if hm != nil {
 			hm.SetConfig(buildHotkeyConfigFromSettings(snapCfg))
+		}
+		if syncFloatPillFn != nil {
+			syncFloatPillFn()
 		}
 		if rebuildTrayFn != nil {
 			mygo.RunOnMain(rebuildTrayFn)
@@ -1248,12 +1305,17 @@ func runDesktopApp(args []string) error {
 		curCfg := cfg
 		cfgMu.Unlock()
 		pList, cInfos, wList := loadAllProviders(curCfg)
+		cfgMu.Lock()
 		chanInfos = cInfos
+		cfgMu.Unlock()
 		ctl.SetProviders(pList)
 		if settingsWin != nil {
 			settingsWin.Update(func() {
 				settingsState.Plugins.Set(wList)
 			})
+		}
+		if syncFloatPillFn != nil {
+			syncFloatPillFn()
 		}
 		if rebuildTrayFn != nil {
 			mygo.RunOnMain(rebuildTrayFn)
@@ -1357,6 +1419,7 @@ func runDesktopApp(args []string) error {
 		pickWin = mygo.NewWindow(pickOpts)
 		vkui.PositionPickWindow(pickWin, platform.CaretRect{}, false, len(cfg.Multi))
 
+		floatState.Theme.Set(cfg.Theme)
 		floatState.OnToggleDictation = func() {
 			if pausedAtomic.Load() {
 				pausedAtomic.Store(false)
@@ -1370,10 +1433,15 @@ func runDesktopApp(args []string) error {
 			go func() {
 				if ctl.IsRecording() {
 					_ = ctl.StopRecording(appCtx)
+				} else if ctl.IsStopping() {
+					ctl.CancelSession()
 				} else {
 					_ = ctl.StartSession(appCtx, true)
 				}
 			}()
+		}
+		floatState.OnCancel = func() {
+			ctl.CancelSession()
 		}
 		floatState.OnOpenSettings = func() {
 			if settingsWin != nil {
@@ -1384,10 +1452,66 @@ func runDesktopApp(args []string) error {
 				}
 			}
 		}
+		floatState.OnHide = func() {
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.AlwaysShowFloat = false
+			})
+			if settingsWin != nil {
+				settingsWin.Update(func() {
+					settingsState.AlwaysShowFloat.Set(false)
+				})
+			}
+		}
 		floatOpts := vkui.FloatPillWindowOptions()
 		floatOpts.Content = ui.View(vkui.FloatPillView(floatState))
 		floatWin = mygo.NewWindow(floatOpts)
-		vkui.PositionFloatPillWindow(floatWin)
+		cfgMu.Lock()
+		initFX, initFY := cfg.FloatX, cfg.FloatY
+		cfgMu.Unlock()
+		vkui.PositionFloatPillWindowAt(floatWin, initFX, initFY)
+
+		var floatMoveMu sync.Mutex
+		var floatMoveTimer *time.Timer
+		var ignoreFloatMoveUntil atomic.Int64
+		markFloatProgrammaticMove := func() {
+			ignoreFloatMoveUntil.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
+			floatMoveMu.Lock()
+			if floatMoveTimer != nil {
+				floatMoveTimer.Stop()
+				floatMoveTimer = nil
+			}
+			floatMoveMu.Unlock()
+		}
+		floatWin.OnMove(func() {
+			if !floatShownOnce.Load() || !floatWin.IsVisible() {
+				return
+			}
+			if time.Now().UnixNano() < ignoreFloatMoveUntil.Load() {
+				return
+			}
+			b := floatWin.Bounds()
+			if b.Width <= 0 || b.Height <= 0 || b.X <= -10000 || b.Y <= -10000 {
+				return
+			}
+			x, y := b.X, b.Y
+			floatMoveMu.Lock()
+			if floatMoveTimer != nil {
+				floatMoveTimer.Stop()
+			}
+			floatMoveTimer = time.AfterFunc(350*time.Millisecond, func() {
+				if time.Now().UnixNano() < ignoreFloatMoveUntil.Load() {
+					return
+				}
+				cfgMu.Lock()
+				px, py := x, y
+				cfg.FloatX = &px
+				cfg.FloatY = &py
+				snapCfg := cfg
+				cfgMu.Unlock()
+				_ = settings.SaveSettings(dataDir, snapCfg)
+			})
+			floatMoveMu.Unlock()
+		})
 
 		syncFloatPillFn = func() {
 			if floatWin == nil {
@@ -1396,14 +1520,18 @@ func runDesktopApp(args []string) error {
 			cfgMu.Lock()
 			show := cfg.AlwaysShowFloat
 			chID := cfg.Channel
+			fx, fy := cfg.FloatX, cfg.FloatY
+			th := cfg.Theme
+			infosSnap := append([]vktypes.ChannelInfo(nil), chanInfos...)
 			cfgMu.Unlock()
 			stateMu.Lock()
 			busy := hudActive || pickActive
 			stateMu.Unlock()
 			p := pausedAtomic.Load()
 			rec := ctl.IsRecording()
+			proc := ctl.IsStopping()
 			chLabel := chID
-			for _, ci := range chanInfos {
+			for _, ci := range infosSnap {
 				if ci.ID == chID {
 					chLabel = ci.Name
 					break
@@ -1418,10 +1546,12 @@ func runDesktopApp(args []string) error {
 				floatState.ChannelLabel.Set(chLabel)
 				floatState.Paused.Set(p)
 				floatState.Recording.Set(rec)
+				floatState.Processing.Set(proc)
+				floatState.Theme.Set(th)
 				if show && !busy {
-					if !floatShownOnce {
-						vkui.PositionFloatPillWindow(floatWin)
-						floatShownOnce = true
+					if floatShownOnce.CompareAndSwap(false, true) {
+						markFloatProgrammaticMove()
+						vkui.PositionFloatPillWindowAt(floatWin, fx, fy)
 					}
 					floatWin.ShowInactive()
 				} else {
@@ -1550,6 +1680,7 @@ func runDesktopApp(args []string) error {
 				s.SoundEnabled = settingsState.SoundEnabled.Peek()
 				s.LowerSystemVolume = settingsState.VolumeDucking.Peek()
 				s.LowerSystemVolumePercent = int(settingsState.VolumeReduction.Peek())
+				s.ForcePasteWithoutTarget = settingsState.PasteFallback.Peek()
 				s.StripPunctuation = settingsState.StripPunctuation.Peek()
 				s.AddTrailingSpace = settingsState.AddTrailing.Peek()
 				s.FocusChangeAction = settingsState.FocusChangeAction.Peek()
@@ -1633,18 +1764,24 @@ func runDesktopApp(args []string) error {
 		go func() {
 			ticker := time.NewTicker(1500 * time.Millisecond)
 			defer ticker.Stop()
+			lastGranted := backend.IsAccessibilityGranted()
 			for {
 				select {
 				case <-appCtx.Done():
 					return
 				case <-ticker.C:
-					if settingsWin == nil || !settingsWin.IsVisible() || settingsState.PermGranted.Peek() {
+					granted := backend.IsAccessibilityGranted()
+					if granted == lastGranted {
 						continue
 					}
-					if backend.IsAccessibilityGranted() {
+					lastGranted = granted
+					if settingsWin != nil {
 						settingsWin.Update(func() {
-							settingsState.PermGranted.Set(true)
+							settingsState.PermGranted.Set(granted)
 						})
+					}
+					if rebuildTrayFn != nil {
+						mygo.RunOnMain(rebuildTrayFn)
 					}
 				}
 			}
@@ -1662,20 +1799,28 @@ func runDesktopApp(args []string) error {
 			})
 		}
 		settingsState.OnAlwaysShowFloatChanged = func(show bool) {
+			cfgMu.Lock()
+			same := cfg.AlwaysShowFloat == show
+			cfgMu.Unlock()
+			if same {
+				return
+			}
 			applyAndSaveSettings(func(s *settings.Settings) {
 				s.AlwaysShowFloat = show
 			})
-			if syncFloatPillFn != nil {
-				syncFloatPillFn()
-			}
 			if rebuildTrayFn != nil {
-				rebuildTrayFn()
+				mygo.RunOnMain(rebuildTrayFn)
 			}
 		}
 		settingsState.OnThemeChanged = func(th string) {
 			applyAndSaveSettings(func(s *settings.Settings) {
 				s.Theme = th
 			})
+			if hudWin != nil {
+				hudWin.Update(func() {
+					hudState.Theme.Set(th)
+				})
+			}
 		}
 		settingsState.OnStartCompare = func() {
 			stopMeter()
@@ -1835,11 +1980,47 @@ func runDesktopApp(args []string) error {
 							settingsState.AlwaysShowFloat.Set(show)
 						})
 					}
-					if syncFloatPillFn != nil {
-						syncFloatPillFn()
+				},
+				OnResetFloatPos: func() {
+					applyAndSaveSettings(func(s *settings.Settings) {
+						s.FloatX = nil
+						s.FloatY = nil
+						s.AlwaysShowFloat = true
+					})
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.AlwaysShowFloat.Set(true)
+						})
 					}
-					if rebuildTrayFn != nil {
-						rebuildTrayFn()
+					if floatWin != nil {
+						markFloatProgrammaticMove()
+						floatWin.Update(func() {
+							vkui.PositionFloatPillWindow(floatWin)
+							floatShownOnce.Store(true)
+							floatWin.ShowInactive()
+						})
+					}
+				},
+				CanCancel: ctl.IsRecording() || ctl.Mode() != controller.ModeIdle,
+				OnCancelSession: func() {
+					ctl.CancelSession()
+				},
+				LastTranscript: ctl.LastTranscript(),
+				OnCopyLastTranscript: func() {
+					txt := ctl.LastTranscript()
+					if txt != "" {
+						go func() { _ = copyTextToClipboard(txt) }()
+					}
+				},
+				HookMissing: !backend.IsAccessibilityGranted(),
+				OnOpenOnboarding: func() {
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.ActivePage.Set(vkui.PageOnboarding)
+							settingsState.OnboardingStep.Set(0)
+						})
+						settingsWin.Show()
+						settingsWin.Focus()
 					}
 				},
 				OnTogglePause: func(p bool) {
@@ -1881,15 +2062,18 @@ func runDesktopApp(args []string) error {
 			cfgMu.Lock()
 			curCfg := cfg
 			micsSnap := append([]audio.DeviceInfo(nil), trayMics...)
+			infosSnap := append([]vktypes.ChannelInfo(nil), chanInfos...)
 			cfgMu.Unlock()
 			p := pausedAtomic.Load()
-			menu := vkui.BuildTrayMenu(trayStatusHeading(curCfg, p), chanInfos, curCfg.Channel, micsSnap, curCfg.Mic, p, makeTrayCallbacks())
+			hookOK := backend.IsAccessibilityGranted()
+			menu := vkui.BuildTrayMenu(trayStatusHeading(curCfg, p, hookOK), infosSnap, curCfg.Channel, micsSnap, curCfg.Mic, p, makeTrayCallbacks())
 			tray.SetMenu(menu)
 		}
 
+		initHookOK := backend.IsAccessibilityGranted()
 		tray, _ = vkui.NewAppTray(
 			assets.TrayIconPNG,
-			trayStatusHeading(cfg, false),
+			trayStatusHeading(cfg, false, initHookOK),
 			chanInfos,
 			cfg.Channel,
 			trayMics,
@@ -1952,6 +2136,8 @@ func runDesktopApp(args []string) error {
 					if ev.Kind == platform.HotPress || ev.Kind == platform.HotLongPress || ev.Kind == platform.HotTap {
 						stopMeter()
 					}
+					// Strict FIFO ordering prevents HotRelease/HotEscape from overtaking
+					// HotLongPress/HotTap (StartSession runs provider handshakes asynchronously).
 					_ = ctl.HandleHotEvent(appCtx, ev)
 				}
 			}
