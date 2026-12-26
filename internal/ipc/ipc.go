@@ -29,9 +29,27 @@ const (
 	MethodPluginInstallDeeplink = "plugin.install_deeplink"
 	MethodMicList               = "mic.list"
 	MethodSettingsSetMic        = "settings.set_mic"
+	MethodStatsSummary          = "stats.summary"
+	MethodHistoryList           = "history.list"
+	MethodHistoryClear          = "history.clear"
 	MethodDaemonQuit            = "daemon.quit"
 	MethodDaemonRestart         = "daemon.restart"
 )
+
+// StatsSummaryParams queries aggregated dictation statistics for a period ("today", "7d", "30d", "all").
+type StatsSummaryParams struct {
+	Period string `json:"period,omitempty"`
+}
+
+// HistoryListParams queries recent utterance history entries.
+type HistoryListParams struct {
+	Limit int `json:"limit,omitempty"`
+}
+
+// HistoryClearParams clears utterance history (and optionally all aggregated stats).
+type HistoryClearParams struct {
+	ClearStats bool `json:"clear_stats,omitempty"`
+}
 
 // SetMicParams configures preferred microphone by ID, display name, or 'default'.
 type SetMicParams struct {

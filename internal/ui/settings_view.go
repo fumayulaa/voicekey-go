@@ -13,6 +13,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/controller"
 	"github.com/fumayulaa/voicekey-go/internal/platform"
 	"github.com/fumayulaa/voicekey-go/internal/settings"
+	"github.com/fumayulaa/voicekey-go/internal/stats"
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
 
@@ -36,6 +37,7 @@ const (
 	PageHotkeys    SettingsPage = "hotkeys"
 	PageAudio      SettingsPage = "audio"
 	PageOutput     SettingsPage = "output"
+	PageStats      SettingsPage = "stats"
 	PageGeneral    SettingsPage = "general"
 )
 
@@ -65,6 +67,7 @@ var settingsNavGroups = []navGroup{
 			{PageHotkeys, "快捷键"},
 			{PageAudio, "音频"},
 			{PageOutput, "输出"},
+			{PageStats, "统计与记录"},
 		},
 	},
 	{
@@ -189,8 +192,8 @@ func buildSettingsPalette(p settingsPalette) settingsPalette {
 		s.LetterSpacing(0.6),
 		s.TextColor(p.TextMute),
 		s.PaddingX(10),
-		s.PaddingTop(8),
-		s.PaddingBottom(2),
+		s.PaddingTop(3),
+		s.PaddingBottom(1),
 	)
 	p.InputStyle = s.Of(
 		s.Height(32),
@@ -445,9 +448,16 @@ type SettingsState struct {
 	VolumeReduction *ui.Signal[float64]
 
 	// Output
-	PasteFallback    *ui.Signal[bool]
-	StripPunctuation *ui.Signal[bool]
-	AddTrailing      *ui.Signal[bool]
+	PasteFallback     *ui.Signal[bool]
+	StripPunctuation  *ui.Signal[bool]
+	AddTrailing       *ui.Signal[bool]
+	FocusChangeAction *ui.Signal[string] // confirm | discard | paste
+
+	// Stats & History
+	HistoryEnabled *ui.Signal[bool]
+	StatsPeriod    *ui.Signal[string] // today | 7d | 30d | all
+	StatsSummary   *ui.Signal[stats.StatsSummary]
+	HistoryRecords *ui.Signal[[]stats.UtteranceRecord]
 
 	// General
 	OpenAtLogin     *ui.Signal[bool]
@@ -480,6 +490,8 @@ type SettingsState struct {
 	OnRequestPermission      func()
 	OnCheckPermission        func()
 	OnCompleteOnboarding     func()
+	OnRefreshStats           func(period string)
+	OnClearHistory           func(clearStats bool)
 }
 
 // NewSettingsState initializes all Settings & Onboarding signals with safe defaults.
@@ -538,6 +550,11 @@ func NewSettingsState() *SettingsState {
 		PasteFallback:     ui.NewSignal(true),
 		StripPunctuation:  ui.NewSignal(false),
 		AddTrailing:       ui.NewSignal(false),
+		FocusChangeAction: ui.NewSignal(settings.FocusChangeConfirm),
+		HistoryEnabled:    ui.NewSignal(false),
+		StatsPeriod:       ui.NewSignal("7d"),
+		StatsSummary:      ui.NewSignalFunc(stats.StatsSummary{Period: "7d"}, func(_, _ stats.StatsSummary) bool { return false }),
+		HistoryRecords:    ui.NewSignalFunc([]stats.UtteranceRecord(nil), func(_, _ []stats.UtteranceRecord) bool { return false }),
 		OpenAtLogin:       ui.NewSignal(false),
 		AlwaysShowFloat:   ui.NewSignal(true),
 		Theme:             ui.NewSignal("system"),
@@ -677,19 +694,19 @@ func SettingsView(state *SettingsState) func() {
 							s.Width(172),
 							s.NoShrink(true),
 							s.Height(s.Fill),
-							s.Padding(12),
-							s.Gap(4),
+							s.Padding(10, 12),
+							s.Gap(2),
 							s.Background(pal.SidebarBg),
 							s.BorderWidth(0, 1, 0, 0),
 							s.BorderColor(pal.Border),
 						)).
 						Children(func() {
-							ui.Column().Style(s.Of(s.NoShrink(true), s.PaddingX(10), s.PaddingTop(4), s.PaddingBottom(6), s.Gap(2))).Children(func() {
+							ui.Column().Style(s.Of(s.NoShrink(true), s.PaddingX(10), s.PaddingTop(2), s.PaddingBottom(3), s.Gap(2))).Children(func() {
 								ui.Text("VoiceKey").Style(s.Of(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(pal.TextMain)))
 								ui.Text("语音输入 · Pure-Go").Style(s.Of(s.FontSize(11), s.TextColor(pal.TextMute)))
 							})
 							ui.ScrollView().Style(s.Of(s.Width(s.Fill), s.Grow(1))).Children(func() {
-								ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(2))).Children(func() {
+								ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(1))).Children(func() {
 									ui.Dynamic(func() {
 										active := state.ActivePage.Get()
 										for _, grp := range settingsNavGroups {
@@ -753,6 +770,8 @@ func SettingsView(state *SettingsState) func() {
 									scrollablePage(func() { renderAudio(state, pal) })
 								case PageOutput:
 									scrollablePage(func() { renderOutput(state, pal) })
+								case PageStats:
+									scrollablePage(func() { renderStats(state, pal) })
 								case PageGeneral:
 									scrollablePage(func() { renderGeneral(state, pal) })
 								}
@@ -1690,8 +1709,204 @@ func renderOutput(state *SettingsState, pal settingsPalette) {
 			themedSwitchDesc(state.StripPunctuation, "去除句末标点", "自动清理句尾的句号、问号等标点，适合搜索框或命令输入。", pal)
 			ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
 			themedSwitchDesc(state.AddTrailing, "补充尾随空格", "在英文或句末自动追加一个空格，方便连续口述衔接。", pal)
+			ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
+			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
+				ui.Text("焦点变更处理（说话中切换窗口或光标时）").Style(pal.BodyStyle)
+				ui.Text("选择是否需要二次确认：选「直接丢弃」可关闭二次确认并自动放弃未注入文本，不阻塞下次说话。").Style(pal.MutedStyle)
+				ui.Dynamic(func() {
+					curAct := state.FocusChangeAction.Get()
+					opts := []struct {
+						id    string
+						label string
+					}{
+						{settings.FocusChangeConfirm, "二次确认（默认）"},
+						{settings.FocusChangeDiscard, "直接丢弃"},
+						{settings.FocusChangePaste, "直接粘贴"},
+					}
+					ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8))).Children(func() {
+						for _, opt := range opts {
+							o := opt
+							st := pal.BtnStyle
+							if curAct == o.id {
+								st = pal.PrimaryBtnStyle
+							}
+							ui.Button(o.label).Style(st).OnClick(func() {
+								state.FocusChangeAction.Set(o.id)
+								state.notifySync()
+							})
+						}
+					})
+				})
+			})
 			ui.Row().Style(s.Of(s.PaddingTop(4), s.Gap(8))).Children(func() {
 				ui.Button("保存输出设置").Style(pal.PrimaryBtnStyle).OnClick(func() { state.notifySync() })
+			})
+		})
+	})
+}
+
+func formatDurationCompact(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	sec := ms / 1000
+	if sec < 60 {
+		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+	}
+	min := sec / 60
+	remSec := sec % 60
+	if min < 60 {
+		return fmt.Sprintf("%dm%02ds", min, remSec)
+	}
+	return fmt.Sprintf("%dh%02dm", min/60, min%60)
+}
+
+func renderStatsKPICard(title, value, sub string, pal settingsPalette) {
+	ui.Box().Style(s.Of(s.Grow(1), s.MinWidth(120), s.Padding(12), s.Radius(10), s.Background(pal.CardBg), s.BorderWidth(1), s.BorderColor(pal.Border))).Children(func() {
+		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(4))).Children(func() {
+			ui.Text(title).Style(s.Of(s.FontSize(11), s.TextColor(pal.TextMute)))
+			ui.Text(value).Style(s.Of(s.FontSize(18), s.FontWeight(s.Bold), s.TextColor(pal.TextMain)))
+			ui.Text(sub).Style(s.Of(s.FontSize(11), s.TextColor(pal.TextMute)))
+		})
+	})
+}
+
+func renderStats(state *SettingsState, pal settingsPalette) {
+	ui.Text("语音统计与历史记录").Style(pal.PageTitleStyle)
+	ui.Dynamic(func() {
+		sum := state.StatsSummary.Get()
+		period := state.StatsPeriod.Get()
+		recs := state.HistoryRecords.Get()
+
+		// Period & action toolbar
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+			ui.Row().Style(s.Of(s.Gap(6))).Children(func() {
+				periods := []struct{ id, label string }{
+					{"today", "今日"},
+					{"7d", "近 7 天"},
+					{"30d", "近 30 天"},
+					{"all", "全部"},
+				}
+				for _, p := range periods {
+					pid := p.id
+					st := pal.BtnStyle
+					if period == pid {
+						st = pal.PrimaryBtnStyle
+					}
+					ui.Button(p.label).Style(st).OnClick(func() {
+						state.StatsPeriod.Set(pid)
+						if state.OnRefreshStats != nil {
+							state.OnRefreshStats(pid)
+						}
+					})
+				}
+			})
+			ui.Row().Style(s.Of(s.Gap(6))).Children(func() {
+				ui.Button("刷新").Style(pal.BtnStyle).OnClick(func() {
+					if state.OnRefreshStats != nil {
+						state.OnRefreshStats(state.StatsPeriod.Peek())
+					}
+				})
+				ui.Button("清空原文历史").Style(pal.DangerBtnStyle).OnClick(func() {
+					if state.OnClearHistory != nil {
+						state.OnClearHistory(false)
+					}
+				})
+			})
+		})
+
+		// 4-card KPI row
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(10))).Children(func() {
+			renderStatsKPICard(
+				"周期字数",
+				fmt.Sprintf("%d 字", sum.Chars),
+				fmt.Sprintf("今日 %d 字 · %d 句", sum.Today.Chars, sum.Today.Utterances),
+				pal,
+			)
+			renderStatsKPICard(
+				"说话时长",
+				formatDurationCompact(sum.DurationMS),
+				fmt.Sprintf("共 %d 句（取消 %d / 丢弃 %d）", sum.Utterances, sum.Cancelled, sum.Discarded),
+				pal,
+			)
+			renderStatsKPICard(
+				"平均语速",
+				fmt.Sprintf("%.0f 字/分", sum.CharsPerMin),
+				fmt.Sprintf("约 %.0f WPM · 连续 %d 天", sum.WordsPerMin, sum.StreakDays),
+				pal,
+			)
+			renderStatsKPICard(
+				"预计节省",
+				fmt.Sprintf("%.1f 分钟", sum.SavedMinutes),
+				fmt.Sprintf("成功率 %.0f%%", sum.ReliabilityRate*100),
+				pal,
+			)
+		})
+
+		// Privacy & history retention setting
+		ui.Box().Style(pal.CardStyle).Children(func() {
+			ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+				ui.Box().Style(s.Of(s.Grow(1), s.MinWidth(0))).Children(func() {
+					themedSwitchDesc(state.HistoryEnabled, "保存识别原文到历史日志", "关闭时仅记录字数、时长、通道与目标应用统计，不落盘具体文本内容。", pal)
+				})
+				ui.Button("保存隐私设置").Style(s.Of(s.NoShrink(true), pal.BtnStyle)).OnClick(func() {
+					state.notifySync()
+				})
+			})
+		})
+
+		// Provider & App breakdown
+		if len(sum.ByProvider) > 0 || len(sum.ByApp) > 0 {
+			ui.Box().Style(pal.CardStyle).Children(func() {
+				ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+					ui.Text("通道与应用分布").Style(s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(pal.TextMain)))
+					for i, ps := range sum.ByProvider {
+						if i >= 5 {
+							break
+						}
+						ui.Text(fmt.Sprintf("通道 %s：%d 句 · %d 字 · 平均延迟 %dms", ps.Provider, ps.Committed, ps.Chars, ps.AvgLatencyMS)).Style(pal.MutedStyle)
+					}
+					for i, as := range sum.ByApp {
+						if i >= 5 {
+							break
+						}
+						ui.Text(fmt.Sprintf("应用 %s：%d 句 · %d 字", as.TargetApp, as.Committed, as.Chars)).Style(pal.MutedStyle)
+					}
+				})
+			})
+		}
+
+		// Recent utterances list
+		ui.Box().Style(pal.CardStyle).Children(func() {
+			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+				ui.Text(fmt.Sprintf("最近语音记录（共保留 %d 条）", sum.RetainedHistory)).Style(s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(pal.TextMain)))
+				if len(recs) == 0 {
+					ui.Text("暂无记录，完成一次语音输入后将自动统计并显示在这里。").Style(pal.MutedStyle)
+				} else {
+					for i, r := range recs {
+						if i >= 20 {
+							break
+						}
+						ts := time.UnixMilli(r.CreatedAtMS).Local().Format("01-02 15:04:05")
+						preview := strings.TrimSpace(r.Text)
+						if preview == "" {
+							preview = fmt.Sprintf("[%s · %d 字]", r.Status, r.CharCount)
+						} else if len([]rune(preview)) > 48 {
+							preview = string([]rune(preview)[:48]) + "…"
+						}
+						meta := fmt.Sprintf("%s · %s · %s · %s", ts, r.Status, r.Provider, formatDurationCompact(r.DurationMS))
+						if r.TargetApp != "" {
+							meta += " · " + r.TargetApp
+						}
+						ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(2))).Children(func() {
+							ui.Text(preview).Style(pal.BodyStyle)
+							ui.Text(meta).Style(s.Of(s.FontSize(11), s.TextColor(pal.TextMute)))
+						})
+						if i+1 < len(recs) && i+1 < 20 {
+							ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
+						}
+					}
+				}
 			})
 		})
 	})

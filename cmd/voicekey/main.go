@@ -32,6 +32,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/pluginrt"
 	"github.com/fumayulaa/voicekey-go/internal/providers"
 	"github.com/fumayulaa/voicekey-go/internal/settings"
+	"github.com/fumayulaa/voicekey-go/internal/stats"
 	vkui "github.com/fumayulaa/voicekey-go/internal/ui"
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
@@ -435,6 +436,7 @@ func buildControllerSettings(cfg settings.Settings) controller.Settings {
 		SilenceStopDisabled: !cfg.SilenceStop,
 		StripPunctuation:    cfg.StripPunctuation,
 		AddTrailingSpace:    cfg.AddTrailingSpace,
+		FocusChangeAction:   cfg.FocusChangeAction,
 		PostSpeechSilence:   time.Duration(cfg.Silence * float64(time.Second)),
 		FramePace:           0,
 		ToastDuration:       2200 * time.Millisecond,
@@ -655,6 +657,8 @@ func runDesktopApp(args []string) error {
 	settingsState.VolumeReduction.Set(float64(cfg.LowerSystemVolumePercent))
 	settingsState.StripPunctuation.Set(cfg.StripPunctuation)
 	settingsState.AddTrailing.Set(cfg.AddTrailingSpace)
+	settingsState.FocusChangeAction.Set(cfg.FocusChangeAction)
+	settingsState.HistoryEnabled.Set(cfg.HistoryEnabled)
 	settingsState.OpenAtLogin.Set(cfg.Autostart)
 	settingsState.AlwaysShowFloat.Set(cfg.AlwaysShowFloat)
 	settingsState.Theme.Set(cfg.Theme)
@@ -707,9 +711,13 @@ func runDesktopApp(args []string) error {
 
 	var hudWin, pickWin, floatWin, settingsWin *mygo.Window
 	floatState := vkui.NewFloatPillState()
+	statsStore, _ := stats.Open(dataDir, cfg.HistoryEnabled, cfg.HistoryLimit)
+	if statsStore != nil {
+		defer statsStore.Close()
+	}
 	var hm *platform.HotkeyMachine
 	var stateMu sync.Mutex
-	var pickActive, hudActive, hudPending bool
+	var pickActive, hudActive, hudPending, compareActive bool
 	var hudShownOnce, pickShownOnce, floatShownOnce bool
 	var lastPickRowCount int
 	var lastPickCaret platform.CaretRect
@@ -717,10 +725,26 @@ func runDesktopApp(args []string) error {
 	syncHotkeyPicking := func() {
 		stateMu.Lock()
 		picking := pickActive || hudPending
+		sessionActive := pickActive || hudActive || hudPending || compareActive
 		stateMu.Unlock()
 		if hm != nil {
 			hm.SetPicking(picking)
+			hm.SetSessionActive(sessionActive)
 		}
+	}
+	refreshStatsUI := func(period string) {
+		if statsStore == nil || settingsWin == nil {
+			return
+		}
+		if period == "" {
+			period = settingsState.StatsPeriod.Peek()
+		}
+		sum := statsStore.Summary(period)
+		recs := statsStore.Recent(30)
+		settingsWin.Update(func() {
+			settingsState.StatsSummary.Set(sum)
+			settingsState.HistoryRecords.Set(recs)
+		})
 	}
 
 	var rebuildTrayFn func()
@@ -823,9 +847,6 @@ func runDesktopApp(args []string) error {
 				})
 			},
 			OnCompare: func(rows []controller.CandidateRow) {
-				if settingsWin == nil {
-					return
-				}
 				allDone := len(rows) > 0
 				for _, r := range rows {
 					if r.State == controller.RowListen || r.State == controller.RowWait {
@@ -833,12 +854,42 @@ func runDesktopApp(args []string) error {
 						break
 					}
 				}
+				stateMu.Lock()
+				compareActive = len(rows) > 0 && !allDone
+				stateMu.Unlock()
+				syncHotkeyPicking()
+				if settingsWin == nil {
+					return
+				}
 				settingsWin.Update(func() {
 					settingsState.CompareRows.Set(rows)
 					if allDone {
 						settingsState.Comparing.Set(false)
 					}
 				})
+			},
+			OnUtterance: func(out controller.UtteranceOutcome) {
+				if statsStore == nil {
+					return
+				}
+				statsStore.Record(stats.UtteranceRecord{
+					Mode:       out.Mode.String(),
+					Status:     out.Status,
+					ErrorCode:  out.ErrorCode,
+					DurationMS: out.DurationMS,
+					LatencyMS:  out.LatencyMS,
+					Provider:   out.ProviderID,
+					TargetApp:  out.TargetApp,
+					Text:       out.Text,
+				})
+				if settingsWin != nil && settingsState.ActivePage.Peek() == vkui.PageStats {
+					go func() {
+						fCtx, cancel := context.WithTimeout(appCtx, 500*time.Millisecond)
+						_ = statsStore.Flush(fCtx)
+						cancel()
+						refreshStatsUI("")
+					}()
+				}
 			},
 			OnChime: func(ev audio.SoundEvent) {
 				soundMu.Lock()
@@ -1122,10 +1173,55 @@ func runDesktopApp(args []string) error {
 			"microphone_count": len(mics),
 			"rows":             ctl.Rows(),
 			"selected":         ctl.SelectedIndex(),
-			"pending_confirm":  pt != "",
-			"pending_text":     pt,
-			"last_error":       ctl.LastError(),
+			"focus_change_action": curCfg.FocusChangeAction,
+			"history_enabled":     curCfg.HistoryEnabled,
+			"pending_confirm":     pt != "",
+			"pending_text":        pt,
+			"last_error":          ctl.LastError(),
 		}, nil
+	})
+	ipcSrv.Register(ipc.MethodStatsSummary, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		if statsStore == nil {
+			return stats.StatsSummary{Period: "7d"}, nil
+		}
+		var p ipc.StatsSummaryParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		_ = statsStore.Flush(ctx)
+		return statsStore.Summary(p.Period), nil
+	})
+	ipcSrv.Register(ipc.MethodHistoryList, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		if statsStore == nil {
+			return []stats.UtteranceRecord{}, nil
+		}
+		var p ipc.HistoryListParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		if p.Limit <= 0 {
+			p.Limit = 30
+		}
+		_ = statsStore.Flush(ctx)
+		recs := statsStore.Recent(p.Limit)
+		if recs == nil {
+			recs = []stats.UtteranceRecord{}
+		}
+		return recs, nil
+	})
+	ipcSrv.Register(ipc.MethodHistoryClear, func(_ context.Context, raw json.RawMessage) (any, error) {
+		if statsStore == nil {
+			return map[string]any{"cleared": false}, nil
+		}
+		var p ipc.HistoryClearParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		if err := statsStore.Clear(p.ClearStats); err != nil {
+			return nil, err
+		}
+		refreshStatsUI("")
+		return map[string]any{"cleared": true, "clear_stats": p.ClearStats}, nil
 	})
 	reloadFn := func(_ context.Context, _ json.RawMessage) (any, error) {
 		if latestCfg, lerr := settings.LoadSettings(dataDir); lerr == nil {
@@ -1399,12 +1495,29 @@ func runDesktopApp(args []string) error {
 		}
 
 		// Wire EVERY SettingsState callback to live persistence, Controller, HotkeyMachine, and Tray!
-		settingsState.OnPageChanged = func(_ vkui.SettingsPage) {
+		settingsState.OnPageChanged = func(page vkui.SettingsPage) {
 			if hm != nil {
 				hm.SetRecording(false, false)
 			}
 			settingsState.RecordingHotkey.Set("")
 			syncMeterPreviewFn()
+			if page == vkui.PageStats {
+				refreshStatsUI("")
+			}
+		}
+		settingsState.OnRefreshStats = func(period string) {
+			if statsStore != nil {
+				fCtx, cancel := context.WithTimeout(appCtx, 500*time.Millisecond)
+				_ = statsStore.Flush(fCtx)
+				cancel()
+			}
+			refreshStatsUI(period)
+		}
+		settingsState.OnClearHistory = func(clearStats bool) {
+			if statsStore != nil {
+				_ = statsStore.Clear(clearStats)
+			}
+			refreshStatsUI("")
 		}
 		settingsState.OnSelectEngine = func(id string) {
 			applyAndSaveSettings(func(s *settings.Settings) {
@@ -1429,6 +1542,11 @@ func runDesktopApp(args []string) error {
 				s.LowerSystemVolumePercent = int(settingsState.VolumeReduction.Peek())
 				s.StripPunctuation = settingsState.StripPunctuation.Peek()
 				s.AddTrailingSpace = settingsState.AddTrailing.Peek()
+				s.FocusChangeAction = settingsState.FocusChangeAction.Peek()
+				s.HistoryEnabled = settingsState.HistoryEnabled.Peek()
+				if statsStore != nil {
+					statsStore.SetOptions(s.HistoryEnabled, s.HistoryLimit)
+				}
 				if settingsState.JevEnabled.Peek() {
 					if s.Jev.Mode == jev.ModeOff {
 						s.Jev.Mode = jev.ModeOfficial

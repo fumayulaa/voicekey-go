@@ -33,6 +33,25 @@ var ErrPendingConfirmation = errors.New("controller: pending transcript awaiting
 // destructive backspaces due to a focus or caret change and waits for user confirmation.
 const FocusChangedWarning = "焦点或光标已变更，待确认提交"
 
+// FocusChangeAction values control behavior when target focus or cursor changes mid-dictation.
+const (
+	FocusChangeConfirm = "confirm" // Default: hold text in HUD for secondary confirmation
+	FocusChangeDiscard = "discard" // Discard uninjected text silently without blocking next session
+	FocusChangePaste   = "paste"   // Paste directly into current window without secondary confirmation
+)
+
+// UtteranceOutcome describes the final result of one dictation session for stats/history logging.
+type UtteranceOutcome struct {
+	Mode       Mode
+	Status     string // "committed" | "cancelled" | "discarded" | "failed"
+	ErrorCode  string
+	DurationMS int64
+	LatencyMS  int64
+	ProviderID string
+	TargetApp  string
+	Text       string
+}
+
 // Default timeouts matching VoiceKey's controller.rs.
 const (
 	DefaultPostSpeechSilence = 1500 * time.Millisecond
@@ -186,6 +205,7 @@ type Settings struct {
 	SilenceStopDisabled bool
 	StripPunctuation    bool
 	AddTrailingSpace    bool
+	FocusChangeAction   string
 	PostSpeechSilence   time.Duration
 	NoSpeechTimeout     time.Duration
 	PostStopTimeout     time.Duration
@@ -207,6 +227,7 @@ func DefaultSettings() Settings {
 		VolumeFraction:    0.25,
 		HoldKeyLabel:      "右 Alt",
 		TapKeyLabel:       "右 Ctrl",
+		FocusChangeAction: FocusChangeConfirm,
 	}
 }
 
@@ -232,6 +253,14 @@ func (s *Settings) sanitize() {
 	if strings.TrimSpace(s.TapKeyLabel) == "" {
 		s.TapKeyLabel = "右 Ctrl"
 	}
+	switch strings.ToLower(strings.TrimSpace(s.FocusChangeAction)) {
+	case FocusChangeDiscard:
+		s.FocusChangeAction = FocusChangeDiscard
+	case FocusChangePaste:
+		s.FocusChangeAction = FocusChangePaste
+	default:
+		s.FocusChangeAction = FocusChangeConfirm
+	}
 }
 
 // Callbacks receive decoupled UI updates from the controller.
@@ -241,6 +270,7 @@ type Callbacks struct {
 	OnCompare         func([]CandidateRow)
 	OnChime           func(audio.SoundEvent)
 	OnCandidateChosen func(providerID, text string)
+	OnUtterance       func(UtteranceOutcome)
 }
 
 // slotStream isolates one provider slot's audio queue, sequence counter, Opus encoder,
@@ -333,10 +363,15 @@ type Controller struct {
 	lastLevel   float32
 	liveText    string
 	lastErr     string
-	preroll     *audio.PrerollRing
-	typer       *platform.Typer
-	pendingText string
-	frontApp    platform.FrontApp
+	preroll         *audio.PrerollRing
+	typer           *platform.Typer
+	pendingText     string
+	pendingProvider string
+	pendingApp      string
+	pendingDurMS    int64
+	pendingLatMS    int64
+	focusDiscarded  bool
+	frontApp        platform.FrontApp
 	sessions    []sessionSlot
 	oldStreams  []*slotStream
 	rows        []CandidateRow
@@ -541,9 +576,43 @@ func (c *Controller) formatOutputText(s string) string {
 // ConfirmPendingCommit explicitly pastes/types the buffered PendingTranscript into the
 // currently focused window at the user's request. If paste/type fails, pendingText is
 // retained fail-closed and surfaced on the HUD so dictated text is never lost.
+func (c *Controller) sessionDurationMSLocked() int64 {
+	if c.startedAt.IsZero() {
+		return 0
+	}
+	end := c.stoppedAt
+	if end.IsZero() || end.Before(c.startedAt) {
+		end = c.nowFn()
+	}
+	if end.Before(c.startedAt) {
+		return 0
+	}
+	return end.Sub(c.startedAt).Milliseconds()
+}
+
+func frontAppLabel(f platform.FrontApp) string {
+	if name := strings.TrimSpace(f.Name); name != "" {
+		return name
+	}
+	return strings.TrimSpace(f.BundleID)
+}
+
+func (c *Controller) emitUtterance(out UtteranceOutcome) {
+	c.mu.Lock()
+	cb := c.callbacks.OnUtterance
+	c.mu.Unlock()
+	if cb != nil {
+		cb(out)
+	}
+}
+
 func (c *Controller) ConfirmPendingCommit(ctx context.Context) error {
 	c.mu.Lock()
 	txt := c.pendingText
+	prov := c.pendingProvider
+	app := c.pendingApp
+	durMS := c.pendingDurMS
+	latMS := c.pendingLatMS
 	backend := c.backend
 	c.mu.Unlock()
 	if txt == "" {
@@ -559,8 +628,21 @@ func (c *Controller) ConfirmPendingCommit(ctx context.Context) error {
 	c.mu.Lock()
 	if c.pendingText == txt {
 		c.pendingText = ""
+		c.pendingProvider = ""
+		c.pendingApp = ""
+		c.pendingDurMS = 0
+		c.pendingLatMS = 0
 	}
 	c.mu.Unlock()
+	c.emitUtterance(UtteranceOutcome{
+		Mode:       ModeSingle,
+		Status:     "committed",
+		DurationMS: durMS,
+		LatencyMS:  latMS,
+		ProviderID: prov,
+		TargetApp:  app,
+		Text:       formatted,
+	})
 	c.emitHudExplicit(0, "", "", true)
 	return nil
 }
@@ -569,9 +651,28 @@ func (c *Controller) ConfirmPendingCommit(ctx context.Context) error {
 func (c *Controller) DismissPendingCommit() {
 	c.mu.Lock()
 	hadPending := c.pendingText != ""
+	txt := c.pendingText
+	prov := c.pendingProvider
+	app := c.pendingApp
+	durMS := c.pendingDurMS
+	latMS := c.pendingLatMS
 	c.pendingText = ""
+	c.pendingProvider = ""
+	c.pendingApp = ""
+	c.pendingDurMS = 0
+	c.pendingLatMS = 0
 	c.mu.Unlock()
 	if hadPending {
+		c.emitUtterance(UtteranceOutcome{
+			Mode:       ModeSingle,
+			Status:     "discarded",
+			ErrorCode:  "focus_changed",
+			DurationMS: durMS,
+			LatencyMS:  latMS,
+			ProviderID: prov,
+			TargetApp:  app,
+			Text:       txt,
+		})
 		c.emitHudExplicit(0, "", "", true)
 	}
 }
@@ -636,6 +737,8 @@ func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) e
 			c.CancelSession()
 		} else if c.PendingTranscript() != "" {
 			c.DismissPendingCommit()
+		} else {
+			c.Disarm()
 		}
 		return nil
 	case platform.HotPick:
@@ -1779,11 +1882,43 @@ func (c *Controller) handleTranscriptEvent(gen, segID uint64, slotIdx int, ev vk
 		// can continue streaming into the same target editor until the session finishes to ModeIdle!
 		if mode == ModeSingle && typer != nil && text != "" {
 			if uerr := typer.Update(text); errors.Is(uerr, platform.ErrTargetFocusChanged) || typer.Degraded() {
+				pending := typer.Pending()
 				c.mu.Lock()
-				if c.gen == gen {
-					c.pendingText = typer.Pending()
-				}
+				focusAct := c.settings.FocusChangeAction
+				backend := c.backend
+				sameGen := c.gen == gen
 				c.mu.Unlock()
+				if sameGen {
+					switch focusAct {
+					case FocusChangeDiscard:
+						c.mu.Lock()
+						if c.gen == gen {
+							c.pendingText = ""
+							c.focusDiscarded = true
+						}
+						c.mu.Unlock()
+					case FocusChangePaste:
+						var perr error
+						if pending != "" && backend != nil {
+							perr = pasteOrTypeText(context.Background(), backend, pending)
+						}
+						c.mu.Lock()
+						if c.gen == gen {
+							if perr != nil {
+								c.pendingText = pending
+							} else {
+								c.pendingText = ""
+							}
+						}
+						c.mu.Unlock()
+					default: // FocusChangeConfirm
+						c.mu.Lock()
+						if c.gen == gen {
+							c.pendingText = pending
+						}
+						c.mu.Unlock()
+					}
+				}
 			}
 		}
 		c.onRowUpdated(gen)
@@ -1818,11 +1953,20 @@ func (c *Controller) handleTranscriptEvent(gen, segID uint64, slotIdx int, ev vk
 	if mode == ModeSingle && typer != nil {
 		if uerr := typer.Update(fullPartial); errors.Is(uerr, platform.ErrTargetFocusChanged) || typer.Degraded() {
 			c.mu.Lock()
+			focusAct := c.settings.FocusChangeAction
 			if c.gen == gen {
-				c.pendingText = typer.Pending()
+				switch focusAct {
+				case FocusChangeDiscard:
+					c.pendingText = ""
+					c.focusDiscarded = true
+				case FocusChangePaste:
+					c.pendingText = ""
+				default:
+					c.pendingText = typer.Pending()
+					hudWarning = FocusChangedWarning
+				}
 			}
 			c.mu.Unlock()
-			hudWarning = FocusChangedWarning
 		}
 	}
 	if mode == ModeSingle {
@@ -1843,9 +1987,13 @@ func (c *Controller) onRowUpdated(gen uint64) {
 	finalCount := 0
 	doneCount := 0
 	firstFinalIdx := -1
-	var singleText, singleErr string
+	var singleText, singleErr, singleProvider string
+	var singleLatMS int64
 	var singleState RowState
 	var pendingCommit string
+	var focusDiscarded bool
+	var sessDurMS int64
+	var targetApp string
 	for i, r := range c.rows {
 		if r.State == RowFinal || r.State == RowError || r.State == RowSkip {
 			doneCount++
@@ -1882,8 +2030,19 @@ func (c *Controller) onRowUpdated(gen uint64) {
 	if mode == ModeSingle && total > 0 {
 		singleText = c.rows[0].Text
 		singleErr = c.rows[0].Err
+		singleProvider = c.rows[0].ProviderID
+		singleLatMS = int64(c.rows[0].LatencyMS)
 		singleState = c.rows[0].State
 		pendingCommit = c.pendingText
+		focusDiscarded = c.focusDiscarded
+		sessDurMS = c.sessionDurationMSLocked()
+		targetApp = frontAppLabel(c.frontApp)
+		if pendingCommit != "" {
+			c.pendingProvider = singleProvider
+			c.pendingApp = targetApp
+			c.pendingDurMS = sessDurMS
+			c.pendingLatMS = singleLatMS
+		}
 	}
 
 	shouldStartJev := false
@@ -1935,14 +2094,46 @@ func (c *Controller) onRowUpdated(gen uint64) {
 	if mode == ModeSingle && allDone {
 		if singleState == RowFinal && singleErr == "" {
 			if !streamTyping && singleText != "" && backend != nil {
-				_ = pasteOrTypeText(context.Background(), backend, singleText)
+				if err := pasteOrTypeText(context.Background(), backend, singleText); err != nil {
+					c.mu.Lock()
+					if c.gen == gen {
+						c.pendingText = singleText
+					}
+					c.mu.Unlock()
+					c.finishToIdleKeepHud(gen)
+					c.emitHudExplicit(0, singleText, fmt.Sprintf("粘贴受限：%v", err), true)
+					return
+				}
 			}
 			if pendingCommit != "" {
 				c.finishToIdleKeepHud(gen)
 				c.emitHudExplicit(0, pendingCommit, FocusChangedWarning, true)
 				return
 			}
+			if focusDiscarded {
+				c.emitUtterance(UtteranceOutcome{
+					Mode:       ModeSingle,
+					Status:     "discarded",
+					ErrorCode:  "focus_changed",
+					DurationMS: sessDurMS,
+					LatencyMS:  singleLatMS,
+					ProviderID: singleProvider,
+					TargetApp:  targetApp,
+					Text:       singleText,
+				})
+				c.finishToIdle(gen)
+				return
+			}
 			if strings.TrimSpace(singleText) == "" {
+				c.emitUtterance(UtteranceOutcome{
+					Mode:       ModeSingle,
+					Status:     "failed",
+					ErrorCode:  "empty_transcript",
+					DurationMS: sessDurMS,
+					LatencyMS:  singleLatMS,
+					ProviderID: singleProvider,
+					TargetApp:  targetApp,
+				})
 				c.playChimeAfterDuckRestore(audio.SoundError)
 				c.finishToIdleKeepHud(gen)
 				if toastDur > 0 {
@@ -1952,7 +2143,26 @@ func (c *Controller) onRowUpdated(gen uint64) {
 				}
 				return
 			}
+			c.emitUtterance(UtteranceOutcome{
+				Mode:       ModeSingle,
+				Status:     "committed",
+				DurationMS: sessDurMS,
+				LatencyMS:  singleLatMS,
+				ProviderID: singleProvider,
+				TargetApp:  targetApp,
+				Text:       singleText,
+			})
 		} else if singleErr != "" {
+			c.emitUtterance(UtteranceOutcome{
+				Mode:       ModeSingle,
+				Status:     "failed",
+				ErrorCode:  singleErr,
+				DurationMS: sessDurMS,
+				LatencyMS:  singleLatMS,
+				ProviderID: singleProvider,
+				TargetApp:  targetApp,
+				Text:       singleText,
+			})
 			c.playChimeAfterDuckRestore(audio.SoundError)
 			c.finishToIdleKeepHud(gen)
 			if toastDur > 0 {
@@ -2186,7 +2396,10 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 
 	text := row.Text
 	provID := row.ProviderID
+	latMS := int64(row.LatencyMS)
+	durMS := c.sessionDurationMSLocked()
 	front := c.frontApp
+	appName := frontAppLabel(front)
 	backend := c.backend
 	sleep := c.sleepFn
 	onChosen := c.callbacks.OnCandidateChosen
@@ -2206,6 +2419,10 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 				c.mu.Lock()
 				if c.gen == gen {
 					c.pendingText = text
+					c.pendingProvider = provID
+					c.pendingApp = appName
+					c.pendingDurMS = durMS
+					c.pendingLatMS = latMS
 				}
 				c.mu.Unlock()
 				c.finishToIdleKeepHud(gen)
@@ -2213,6 +2430,17 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 				return err
 			}
 		}
+	}
+	if strings.TrimSpace(text) != "" {
+		c.emitUtterance(UtteranceOutcome{
+			Mode:       ModePick,
+			Status:     "committed",
+			DurationMS: durMS,
+			LatencyMS:  latMS,
+			ProviderID: provID,
+			TargetApp:  appName,
+			Text:       text,
+		})
 	}
 	c.finishToIdle(gen)
 	return nil
@@ -2223,6 +2451,16 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 func (c *Controller) CancelSession() {
 	c.mu.Lock()
 	wasActive := c.recording || c.phase != phaseIdle || c.mode != ModeIdle
+	prevMode := c.mode
+	var cancelProv string
+	if len(c.rows) > 0 {
+		cancelProv = c.rows[0].ProviderID
+	} else {
+		cancelProv = c.settings.ActiveProviderID
+	}
+	cancelDurMS := c.sessionDurationMSLocked()
+	cancelApp := frontAppLabel(c.frontApp)
+	cancelText := c.liveText
 	c.gen++
 	c.segGen++
 	c.jevToken++
@@ -2234,6 +2472,11 @@ func (c *Controller) CancelSession() {
 	c.mode = ModeIdle
 	c.lastLevel = 0
 	c.pendingText = ""
+	c.pendingProvider = ""
+	c.pendingApp = ""
+	c.pendingDurMS = 0
+	c.pendingLatMS = 0
+	c.focusDiscarded = false
 	c.liveText = ""
 	c.preroll.Drain()
 	c.cancelTimersLocked()
@@ -2269,6 +2512,16 @@ func (c *Controller) CancelSession() {
 	if len(streams) > 0 {
 		c.cleanupStreams(streams, true)
 	}
+	if prevMode != ModeIdle {
+		c.emitUtterance(UtteranceOutcome{
+			Mode:       prevMode,
+			Status:     "cancelled",
+			DurationMS: cancelDurMS,
+			ProviderID: cancelProv,
+			TargetApp:  cancelApp,
+			Text:       cancelText,
+		})
+	}
 	c.emitHudExplicit(0, "", "", true)
 	c.emitPick()
 }
@@ -2297,6 +2550,7 @@ func (c *Controller) finishToIdleKeepHud(gen uint64) {
 	c.choosePending = false
 	c.lastLevel = 0
 	c.liveText = ""
+	c.focusDiscarded = false
 	if c.typer != nil {
 		c.typer.Finish()
 		c.typer = nil
