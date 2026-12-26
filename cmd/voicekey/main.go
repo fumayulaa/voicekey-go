@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,7 +36,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.4"
+const AppVersion = "1.0.5"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -46,6 +47,12 @@ func main() {
 		case "doctor":
 			if err := runDoctor(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "doctor failed: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "diag", "e2e":
+			if err := runDiag(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "diag failed: %v\n", err)
 				os.Exit(1)
 			}
 			return
@@ -85,6 +92,7 @@ type doctorReport struct {
 	DataDir               string   `json:"data_dir"`
 	BuiltinProviders      []string `json:"builtin_providers"`
 	InstalledWASMPlugins  []string `json:"installed_wasm_plugins"`
+	MicrophoneCount       int      `json:"microphone_count"`
 	OpusSelfTest          string   `json:"opus_self_test"`
 	OpusBaiduCBRBytes     int      `json:"opus_baidu_cbr_bytes"`
 	OpusFinalRangeNonZero bool     `json:"opus_final_range_nonzero"`
@@ -115,6 +123,8 @@ func runDoctor(args []string) error {
 	for _, rec := range regFile.Plugins {
 		wasmIDs = append(wasmIDs, fmt.Sprintf("%s@%s(enabled=%v)", rec.Manifest.ID, rec.Manifest.Version, rec.Enabled))
 	}
+
+	mics, _ := audio.ListMicrophones()
 
 	ctx := context.Background()
 	enc, err := opus.NewEncoder(ctx, opus.Config{
@@ -150,6 +160,7 @@ func runDoctor(args []string) error {
 		DataDir:               dir,
 		BuiltinProviders:      builtinIDs,
 		InstalledWASMPlugins:  wasmIDs,
+		MicrophoneCount:       len(mics),
 		OpusSelfTest:          "ok",
 		OpusBaiduCBRBytes:     len(pkt),
 		OpusFinalRangeNonZero: rng != 0,
@@ -165,6 +176,7 @@ func runDoctor(args []string) error {
 	fmt.Printf("  DataDir          : %s\n", rep.DataDir)
 	fmt.Printf("  Built-in Engines : %d (%s)\n", len(rep.BuiltinProviders), strings.Join(rep.BuiltinProviders, ", "))
 	fmt.Printf("  WASM Plugins     : %d\n", len(rep.InstalledWASMPlugins))
+	fmt.Printf("  Microphones      : %d\n", rep.MicrophoneCount)
 	fmt.Printf("  Opus Self-Test   : %s (Baidu 32kbps CBR = %dB, final_range_ok=%v)\n", rep.OpusSelfTest, rep.OpusBaiduCBRBytes, rep.OpusFinalRangeNonZero)
 	fmt.Printf("  Accessibility    : %v\n", rep.AccessibilityGranted)
 	return nil
@@ -174,12 +186,16 @@ func runTestBuiltin(args []string) error {
 	fs := flag.NewFlagSet("test-builtin", flag.ContinueOnError)
 	fast := fs.Bool("fast", false, "Stream frames without 20ms real-time sleep")
 	asJSON := fs.Bool("json", false, "Emit JSON result")
+	dataDir := fs.String("data-dir", "", "Override VoiceKey data directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *dataDir != "" {
+		settings.SetDataDir(*dataDir)
+	}
 	rest := fs.Args()
 	if len(rest) < 2 {
-		return errors.New("usage: voicekey test-builtin [--fast] [--json] <provider-id> <sample.wav>")
+		return errors.New("usage: voicekey test-builtin [--fast] [--json] [--data-dir DIR] <provider-id> <sample.wav>")
 	}
 	providerID, wavPath := rest[0], rest[1]
 	dir := settings.DataDir()
@@ -214,20 +230,9 @@ func runTestBuiltin(args []string) error {
 	defer cancel()
 
 	spec := target.Manifest().Audio
-	var opusEnc *opus.Encoder
+	var opusEnc controller.SlotOpusEncoder
 	if spec.Codec == vktypes.CodecOpus {
-		app := opus.AppAudio
-		if spec.OpusApp == vktypes.OpusAppVoIP {
-			app = opus.AppVoIP
-		}
-		opusEnc, err = opus.NewEncoder(ctx, opus.Config{
-			SampleRate: 16000,
-			Channels:   1,
-			App:        app,
-			Bitrate:    spec.Bitrate,
-			Complexity: spec.Complexity,
-			VBR:        spec.VBR,
-		})
+		opusEnc, err = newSlotOpusEncoder(ctx, spec)
 		if err != nil {
 			return err
 		}
@@ -237,9 +242,15 @@ func runTestBuiltin(args []string) error {
 	start := time.Now()
 	doneCh := make(chan vktypes.TranscriptEvent, 1)
 	var finalOnce sync.Once
+	var partialCount int
+	var firstPartialMS int64
 	sess, err := target.StartSession(ctx, "cli-test", func(ev vktypes.TranscriptEvent) {
 		switch ev.Type {
 		case vktypes.EventPartial:
+			partialCount++
+			if firstPartialMS == 0 {
+				firstPartialMS = time.Since(start).Milliseconds()
+			}
 			if !*asJSON {
 				fmt.Printf("… %s\n", ev.Text)
 			}
@@ -278,6 +289,9 @@ func runTestBuiltin(args []string) error {
 		if err := pushPCM(zeroPCM, false); err != nil {
 			return err
 		}
+		if !*fast {
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 	for off := 0; off < len(samples); off += 320 {
 		end := off + 320
@@ -304,15 +318,17 @@ func runTestBuiltin(args []string) error {
 		elapsedMS := time.Since(start).Milliseconds()
 		if *asJSON {
 			return json.NewEncoder(os.Stdout).Encode(map[string]any{
-				"provider_id": providerID,
-				"type":        ev.Type,
-				"text":        ev.Text,
-				"error":       ev.Message,
-				"elapsed_ms":  elapsedMS,
+				"provider_id":      providerID,
+				"type":             ev.Type,
+				"text":             ev.Text,
+				"partials":         partialCount,
+				"first_partial_ms": firstPartialMS,
+				"error":            ev.Message,
+				"elapsed_ms":       elapsedMS,
 			})
 		}
 		if ev.Type == vktypes.EventFinal {
-			fmt.Printf("FINAL: %s (%.2fs)\n", ev.Text, float64(elapsedMS)/1000.0)
+			fmt.Printf("FINAL: %s (%.2fs, partials=%d)\n", ev.Text, float64(elapsedMS)/1000.0, partialCount)
 			return nil
 		}
 		return fmt.Errorf("%s: %s", ev.Type, ev.Message)
@@ -322,52 +338,6 @@ func runTestBuiltin(args []string) error {
 	}
 }
 
-type opusPool struct {
-	mu   sync.Mutex
-	encs map[string]*opus.Encoder
-}
-
-func newOpusPool() *opusPool {
-	return &opusPool{encs: make(map[string]*opus.Encoder)}
-}
-
-func (p *opusPool) Encode(ctx context.Context, spec vktypes.AudioSpec, pcm []int16) ([]byte, uint32, error) {
-	key := fmt.Sprintf("%s:%d:%d:%v", spec.OpusApp, spec.Bitrate, spec.Complexity, spec.VBR)
-	p.mu.Lock()
-	enc, ok := p.encs[key]
-	if !ok {
-		app := opus.AppAudio
-		if spec.OpusApp == vktypes.OpusAppVoIP {
-			app = opus.AppVoIP
-		}
-		var err error
-		enc, err = opus.NewEncoder(ctx, opus.Config{
-			SampleRate: 16000,
-			Channels:   1,
-			App:        app,
-			Bitrate:    spec.Bitrate,
-			Complexity: spec.Complexity,
-			VBR:        spec.VBR,
-		})
-		if err != nil {
-			p.mu.Unlock()
-			return nil, 0, err
-		}
-		p.encs[key] = enc
-	}
-	p.mu.Unlock()
-	return enc.Encode(ctx, pcm)
-}
-
-func (p *opusPool) Close(ctx context.Context) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, enc := range p.encs {
-		_ = enc.Close(ctx)
-	}
-	p.encs = make(map[string]*opus.Encoder)
-}
-
 func extractDeepLinkArg(args []string) string {
 	for _, a := range args {
 		if strings.HasPrefix(a, "voicekey://") {
@@ -375,6 +345,21 @@ func extractDeepLinkArg(args []string) string {
 		}
 	}
 	return ""
+}
+
+func parseDesktopFlags(args []string) (headlessNoShow bool) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--data-dir":
+			if i+1 < len(args) {
+				settings.SetDataDir(args[i+1])
+				i++
+			}
+		case "--minimized", "--tray-only", "--hidden":
+			headlessNoShow = true
+		}
+	}
+	return headlessNoShow
 }
 
 func buildHotkeyConfigFromSettings(cfg settings.Settings) platform.HotkeyConfig {
@@ -396,8 +381,47 @@ func buildHotkeyConfigFromSettings(cfg settings.Settings) platform.HotkeyConfig 
 	return platform.ResolveHotkeyConfig(cfg.HoldKey, combo, tap)
 }
 
+func buildControllerSettings(cfg settings.Settings) controller.Settings {
+	lastPick := ""
+	if cfg.LastPick != nil {
+		lastPick = *cfg.LastPick
+	}
+	pickCounts := make(map[string]int, len(cfg.PickCounts))
+	for k, v := range cfg.PickCounts {
+		pickCounts[k] = v
+	}
+	return controller.Settings{
+		ActiveProviderID:    cfg.Channel,
+		MultiProviderIDs:    append([]string(nil), cfg.Multi...),
+		PickMode:            cfg.Channel == "all",
+		PickCounts:          pickCounts,
+		LastPick:            lastPick,
+		StreamTyping:        cfg.Streaming,
+		LiveTextDisabled:    !cfg.LiveText,
+		SilenceStopDisabled: !cfg.SilenceStop,
+		StripPunctuation:    cfg.StripPunctuation,
+		AddTrailingSpace:    cfg.AddTrailingSpace,
+		PostSpeechSilence:   time.Duration(cfg.Silence * float64(time.Second)),
+		FramePace:           12 * time.Millisecond,
+		ToastDuration:       2200 * time.Millisecond,
+		VolumeDuckEnabled:   cfg.LowerSystemVolume,
+		VolumeFraction:      cfg.RetainedSystemVolumeFraction(),
+		JevEnabled:          cfg.Jev.Mode != jev.ModeOff,
+		PickGrace:           time.Duration(cfg.Jev.SelectionWaitMS) * time.Millisecond,
+	}
+}
+
+func trayStatusHeading(cfg settings.Settings, paused bool) string {
+	if paused {
+		return "已暂停监听"
+	}
+	return fmt.Sprintf("长按 %s 或点按 %s 说话", cfg.HoldDisplayName(), cfg.TapDisplayName())
+}
+
 func runDesktopApp(args []string) error {
+	trayOnlyFlag := parseDesktopFlags(args)
 	dataDir := settings.DataDir()
+
 	mygo.App.SetName("VoiceKey")
 	mygo.App.SetVersion(AppVersion)
 
@@ -410,9 +434,21 @@ func runDesktopApp(args []string) error {
 		return nil
 	}
 
+	// Keep the tray daemon alive when all windows are hidden/closed, and track explicit Quit
+	// so settingsWin.OnClose hides to tray on [X] click without blocking mygo.App.Quit()!
+	var appQuitting atomic.Bool
+	mygo.App.OnWindowAllClosed(func() {})
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		appQuitting.Store(true)
+	})
+	if runtime.GOOS == "darwin" {
+		mygo.App.SetActivationPolicy("accessory")
+	}
+
 	appCtx, appCancel := context.WithCancel(context.Background())
 	defer appCancel()
 
+	var cfgMu sync.Mutex
 	cfg, _ := settings.LoadSettings(dataDir)
 	accStore := settings.NewAccountsStore(dataDir)
 	pluginStore := pluginmgr.NewStore(dataDir)
@@ -423,13 +459,10 @@ func runDesktopApp(args []string) error {
 	}
 	defer wasmRT.Close(context.Background())
 
-	opPool := newOpusPool()
-	defer opPool.Close(context.Background())
-
 	registry := pluginrt.NewRegistry()
 	defer registry.Close()
 
-	loadAllProviders := func() ([]vktypes.Provider, []vktypes.ChannelInfo, []vktypes.PluginManifest) {
+	loadAllProviders := func(curCfg settings.Settings) ([]vktypes.Provider, []vktypes.ChannelInfo, []vktypes.PluginManifest) {
 		for _, id := range registry.List() {
 			_ = registry.Unregister(id)
 		}
@@ -500,8 +533,16 @@ func runDesktopApp(args []string) error {
 			}
 		}
 
-		members := make([]pluginrt.GroupMember, 0, len(cfg.Multi))
-		for _, mid := range cfg.Multi {
+		// Always include "all" ("多渠道（说完挑选）") in tray selector matching original VoiceKey!
+		chanInfos = append(chanInfos, vktypes.ChannelInfo{
+			ID:      "all",
+			Name:    "多渠道（说完挑选）",
+			Kind:    "multi",
+			Enabled: true,
+		})
+
+		members := make([]pluginrt.GroupMember, 0, len(curCfg.Multi))
+		for _, mid := range curCfg.Multi {
 			members = append(members, pluginrt.GroupMember{ProviderID: mid, Weight: 1})
 		}
 		if len(members) >= 2 {
@@ -521,7 +562,7 @@ func runDesktopApp(args []string) error {
 				})
 			}
 		}
-		for _, rg := range cfg.RoutingGroups {
+		for _, rg := range curCfg.RoutingGroups {
 			var gm []pluginrt.GroupMember
 			for _, ch := range rg.Channels {
 				gm = append(gm, pluginrt.GroupMember{ProviderID: ch, Weight: 1})
@@ -547,38 +588,65 @@ func runDesktopApp(args []string) error {
 		return allProvs, chanInfos, wasmManifests
 	}
 
-	provs, chanInfos, wasmManifests := loadAllProviders()
+	provs, chanInfos, wasmManifests := loadAllProviders(cfg)
+
+	backend := platform.DefaultBackend()
+	capture := audio.NewMyGoCapture(cfg.Mic)
+	var soundPlayer *audio.SoundCuePlayer
+	var soundMu sync.Mutex
 
 	hudState := vkui.NewHudState()
 	pickState := vkui.NewPickState()
 	settingsState := vkui.NewSettingsState()
+	settingsState.PermGranted.Set(backend.IsAccessibilityGranted())
 	settingsState.Plugins.Set(wasmManifests)
 	settingsState.ActiveEngine.Set(cfg.Channel)
+	settingsState.MultiChannels.Set(append([]string(nil), cfg.Multi...))
 	settingsState.StreamTyping.Set(cfg.Streaming)
+	settingsState.LiveText.Set(cfg.LiveText)
+	settingsState.SilenceStop.Set(cfg.SilenceStop)
 	settingsState.PostSpeechSeconds.Set(cfg.Silence)
 	settingsState.SoundEnabled.Set(cfg.SoundEnabled)
 	settingsState.VolumeDucking.Set(cfg.LowerSystemVolume)
 	settingsState.VolumeReduction.Set(float64(cfg.LowerSystemVolumePercent))
+	settingsState.StripPunctuation.Set(cfg.StripPunctuation)
+	settingsState.AddTrailing.Set(cfg.AddTrailingSpace)
 	settingsState.OpenAtLogin.Set(cfg.Autostart)
 	settingsState.Theme.Set(cfg.Theme)
-	if cfg.HoldCombo != nil && cfg.HoldCombo.Name != "" {
-		settingsState.HoldKeyName.Set(cfg.HoldCombo.Name)
+	settingsState.JevEnabled.Set(cfg.Jev.Mode != jev.ModeOff)
+	settingsState.JevWaitMS.Set(float64(cfg.Jev.SelectionWaitMS))
+	settingsState.JevThreshold.Set(string(cfg.Jev.SelectionThreshold))
+	settingsState.HoldKeyID.Set(cfg.HoldKey)
+	settingsState.HoldKeyName.Set(cfg.HoldDisplayName())
+	settingsState.TapKeyName.Set(cfg.TapDisplayName())
+	settingsState.SelectedMicID.Set(cfg.Mic)
+	if mics, merr := audio.ListMicrophones(); merr == nil {
+		settingsState.AvailableMics.Set(mics)
+		for _, m := range mics {
+			if cfg.Mic != "" && m.ID == cfg.Mic {
+				settingsState.SelectedMic.Set(m.Name)
+			}
+		}
 	}
-	if cfg.TapShortcut != nil && cfg.TapShortcut.Name != "" {
-		settingsState.TapKeyName.Set(cfg.TapShortcut.Name)
+	settingsState.QwenApp.LoggedIn.Set(accStore.Has(settings.QwenAppLogin))
+	if settingsState.QwenApp.LoggedIn.Peek() {
+		settingsState.QwenApp.Status.Set("已登录")
+	}
+	settingsState.Bageshuo.LoggedIn.Set(accStore.Has(settings.BageshuoLogin))
+	if settingsState.Bageshuo.LoggedIn.Peek() {
+		settingsState.Bageshuo.Status.Set("已登录")
 	}
 	if cfg.Onboarded {
 		settingsState.ActivePage.Set(vkui.PageRecognize)
+	} else {
+		settingsState.ActivePage.Set(vkui.PageOnboarding)
 	}
-
-	backend := platform.DefaultBackend()
-	capture := audio.NewMyGoCapture(cfg.Mic)
-	soundPlayer := audio.NewSoundCuePlayer(cfg.SoundEnabled)
 
 	var hudWin, pickWin, settingsWin *mygo.Window
 	var hm *platform.HotkeyMachine
 	var stateMu sync.Mutex
 	var pickActive, hudPending bool
+	var hudShownOnce, pickShownOnce bool
 	syncHotkeyPicking := func() {
 		stateMu.Lock()
 		picking := pickActive || hudPending
@@ -588,36 +656,32 @@ func runDesktopApp(args []string) error {
 		}
 	}
 
+	var rebuildTrayFn func()
+	var syncMeterPreviewFn func()
+
 	ctl := controller.NewController(controller.Config{
-		Backend:    backend,
-		Capture:    capture,
-		OpusEncode: opPool.Encode,
-		Providers:  provs,
+		Backend:        backend,
+		Capture:        capture,
+		NewOpusEncoder: newSlotOpusEncoder,
+		Providers:      provs,
 		JevPick: func(ctx context.Context, rows []controller.CandidateRow) (int, error) {
-			if cfg.Jev.Mode == jev.ModeOff {
+			cfgMu.Lock()
+			jcfg := cfg.Jev
+			cfgMu.Unlock()
+			if jcfg.Mode == jev.ModeOff {
 				return 0, errors.New("jev disabled")
 			}
 			texts := make([]string, len(rows))
 			for i, r := range rows {
 				texts[i] = r.Text
 			}
-			picked, err := jev.Pick(ctx, cfg.Jev, texts)
+			picked, err := jev.Pick(ctx, jcfg, texts)
 			if err != nil {
 				return 0, err
 			}
 			return picked.Index, nil
 		},
-		Settings: controller.Settings{
-			ActiveProviderID:  cfg.Channel,
-			MultiProviderIDs:  cfg.Multi,
-			PickMode:          cfg.Channel == "all",
-			StreamTyping:      cfg.Streaming,
-			PostSpeechSilence: time.Duration(cfg.Silence * float64(time.Second)),
-			VolumeDuckEnabled: cfg.LowerSystemVolume,
-			VolumeFraction:    cfg.RetainedSystemVolumeFraction(),
-			JevEnabled:        cfg.Jev.Mode != jev.ModeOff,
-			PickGrace:         time.Duration(cfg.Jev.SelectionWaitMS) * time.Millisecond,
-		},
+		Settings: buildControllerSettings(cfg),
 		Callbacks: controller.Callbacks{
 			OnHud: func(snap controller.HudSnapshot) {
 				stateMu.Lock()
@@ -627,30 +691,51 @@ func runDesktopApp(args []string) error {
 				if hudWin == nil {
 					return
 				}
+				showHud := snap.Mode == controller.ModeSingle || snap.PendingConfirm || snap.Err != ""
 				hudWin.Update(func() {
 					hudState.Apply(snap)
 					hudWin.SetIgnoreMouseEvents(!snap.PendingConfirm)
-					if snap.Mode != controller.ModeIdle || snap.PendingConfirm || snap.Err != "" {
+					if showHud {
+						if !hudShownOnce || !hudWin.IsVisible() {
+							vkui.PositionHudWindow(hudWin)
+							hudShownOnce = true
+						}
 						hudWin.ShowInactive()
 					} else {
 						hudWin.Hide()
 					}
 				})
+				if settingsWin != nil && snap.Text != "" {
+					settingsWin.Update(func() {
+						settingsState.TryText.Set(snap.Text)
+					})
+				}
 			},
 			OnPick: func(snap controller.PickSnapshot) {
-				showPick := len(snap.Rows) > 1 && ctlModeIsPick(snap)
+				showPick := snap.Mode == controller.ModePick && len(snap.Rows) > 0
 				stateMu.Lock()
+				wasActive := pickActive
 				pickActive = showPick
 				stateMu.Unlock()
 				syncHotkeyPicking()
 				if pickWin == nil {
 					return
 				}
+				var caret platform.CaretRect
+				var hasCaret bool
+				if showPick && !wasActive {
+					caret, hasCaret = backend.Caret()
+				}
 				pickWin.Update(func() {
 					pickState.Apply(snap)
 					if showPick {
-						x, y := pickWin.Position()
-						vkui.ResizePickWindow(pickWin, x, y, len(snap.Rows))
+						if !wasActive || !pickShownOnce || !pickWin.IsVisible() {
+							vkui.PositionPickWindow(pickWin, caret, hasCaret, len(snap.Rows))
+							pickShownOnce = true
+						} else {
+							b := pickWin.Bounds()
+							vkui.ResizePickWindow(pickWin, b.X, b.Y, len(snap.Rows))
+						}
 						pickWin.ShowInactive()
 					} else {
 						pickWin.Hide()
@@ -661,16 +746,53 @@ func runDesktopApp(args []string) error {
 				if settingsWin == nil {
 					return
 				}
+				allDone := len(rows) > 0
+				for _, r := range rows {
+					if r.State == controller.RowListen || r.State == controller.RowWait {
+						allDone = false
+						break
+					}
+				}
 				settingsWin.Update(func() {
 					settingsState.CompareRows.Set(rows)
+					if allDone {
+						settingsState.Comparing.Set(false)
+					}
 				})
 			},
 			OnChime: func(ev audio.SoundEvent) {
-				soundPlayer.Play(ev)
+				soundMu.Lock()
+				sp := soundPlayer
+				soundMu.Unlock()
+				if sp != nil {
+					sp.Play(ev)
+				}
+			},
+			OnCandidateChosen: func(providerID, text string) {
+				cfgMu.Lock()
+				if cfg.PickCounts == nil {
+					cfg.PickCounts = map[string]int{}
+				}
+				cfg.PickCounts[providerID]++
+				pid := providerID
+				cfg.LastPick = &pid
+				savedCfg := cfg
+				cfgMu.Unlock()
+				_ = settings.SaveSettings(dataDir, savedCfg)
+				if settingsWin != nil && text != "" {
+					settingsWin.Update(func() {
+						settingsState.TryText.Set(text)
+					})
+				}
 			},
 		},
 	})
 	defer ctl.Shutdown()
+
+	// Dedicated async hotkey event queue so WH_KEYBOARD_LL / CGEventTap callbacks return in <30us
+	// and NEVER stall or get unhooked by OS LowLevelHooksTimeout during mic open or TLS handshakes!
+	hotEventCh := make(chan platform.HotEvent, 128)
+	var pausedAtomic atomic.Bool
 
 	hudState.OnConfirmPending = func() {
 		go func() {
@@ -679,6 +801,29 @@ func runDesktopApp(args []string) error {
 	}
 	hudState.OnDismissPending = func() {
 		ctl.DismissPendingCommit()
+	}
+
+	applyAndSaveSettings := func(mut func(*settings.Settings)) {
+		cfgMu.Lock()
+		mut(&cfg)
+		cfg.Sanitize()
+		snapCfg := cfg
+		cfgMu.Unlock()
+
+		_ = settings.SaveSettings(dataDir, snapCfg)
+		capture.SetDeviceID(snapCfg.Mic)
+		soundMu.Lock()
+		if soundPlayer != nil {
+			soundPlayer.SetEnabled(snapCfg.SoundEnabled)
+		}
+		soundMu.Unlock()
+		ctl.UpdateSettings(buildControllerSettings(snapCfg))
+		if hm != nil {
+			hm.SetConfig(buildHotkeyConfigFromSettings(snapCfg))
+		}
+		if rebuildTrayFn != nil {
+			mygo.RunOnMain(rebuildTrayFn)
+		}
 	}
 
 	enqueueDeepLink := func(spec ipc.DeepLinkSpec) {
@@ -703,22 +848,122 @@ func runDesktopApp(args []string) error {
 		}
 	}
 
+	// Register full IPC server for vkctl & automated real-machine diagnostics.
 	ipcSrv := ipc.NewServer(dataDir)
 	ipcSrv.Register(ipc.MethodSessionToggle, func(ctx context.Context, _ json.RawMessage) (any, error) {
 		if ctl.IsRecording() {
 			err := ctl.StopRecording(ctx)
-			return map[string]any{"recording": false}, err
+			return map[string]any{"recording": false, "mode": ctl.Mode().String()}, err
 		}
 		err := ctl.StartSession(appCtx, true)
-		return map[string]any{"recording": err == nil}, err
+		return map[string]any{"recording": err == nil, "mode": ctl.Mode().String()}, err
 	})
 	ipcSrv.Register(ipc.MethodSessionStart, func(_ context.Context, _ json.RawMessage) (any, error) {
 		err := ctl.StartSession(appCtx, true)
-		return map[string]any{"recording": err == nil}, err
+		return map[string]any{"recording": err == nil, "mode": ctl.Mode().String()}, err
 	})
 	ipcSrv.Register(ipc.MethodSessionStop, func(ctx context.Context, _ json.RawMessage) (any, error) {
 		err := ctl.StopRecording(ctx)
-		return map[string]any{"recording": false}, err
+		return map[string]any{"recording": false, "mode": ctl.Mode().String()}, err
+	})
+	ipcSrv.Register(ipc.MethodSessionSetChannel, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p ipc.SetChannelParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch := strings.TrimSpace(p.Channel)
+		if ch == "" {
+			return nil, errors.New("channel cannot be empty")
+		}
+		applyAndSaveSettings(func(s *settings.Settings) {
+			s.Channel = ch
+			if len(p.Multi) >= 2 {
+				s.Multi = append([]string(nil), p.Multi...)
+			}
+		})
+		if settingsWin != nil {
+			settingsWin.Update(func() {
+				settingsState.ActiveEngine.Set(ch)
+				if len(p.Multi) >= 2 {
+					settingsState.MultiChannels.Set(append([]string(nil), p.Multi...))
+				}
+			})
+		}
+		return map[string]any{"channel": ch, "pick_mode": ch == "all"}, nil
+	})
+	ipcSrv.Register(ipc.MethodSessionSimHot, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p ipc.SimHotParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		switch strings.ToLower(strings.TrimSpace(p.Action)) {
+		case "hold":
+			holdDur := time.Duration(p.HoldMS) * time.Millisecond
+			if holdDur <= 0 {
+				holdDur = 600 * time.Millisecond
+			}
+			hotEventCh <- platform.HotEvent{Kind: platform.HotPress}
+			hotEventCh <- platform.HotEvent{Kind: platform.HotLongPress}
+			go func() {
+				time.Sleep(holdDur)
+				hotEventCh <- platform.HotEvent{Kind: platform.HotRelease}
+			}()
+			return map[string]any{"simulated": "hold", "hold_ms": holdDur.Milliseconds()}, nil
+		case "escape", "esc":
+			hotEventCh <- platform.HotEvent{Kind: platform.HotEscape}
+			return map[string]any{"simulated": "escape"}, nil
+		case "cancel":
+			hotEventCh <- platform.HotEvent{Kind: platform.HotCancel}
+			return map[string]any{"simulated": "cancel"}, nil
+		default:
+			hotEventCh <- platform.HotEvent{Kind: platform.HotTap}
+			return map[string]any{"simulated": "tap"}, nil
+		}
+	})
+	ipcSrv.Register(ipc.MethodSessionPick, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p ipc.PickParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		var sp platform.Special
+		switch strings.ToLower(strings.TrimSpace(p.Key)) {
+		case "up":
+			sp = platform.SpecialUp
+		case "down":
+			sp = platform.SpecialDown
+		case "enter", "return":
+			sp = platform.SpecialEnter
+		case "esc", "escape":
+			sp = platform.SpecialEscape
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+			sp = platform.SpecialDigit0 + platform.Special(p.Key[0]-'0')
+		default:
+			return nil, fmt.Errorf("unsupported pick key %q", p.Key)
+		}
+		err := ctl.HandlePickKey(ctx, sp)
+		return map[string]any{"mode": ctl.Mode().String(), "selected": ctl.SelectedIndex()}, err
+	})
+	ipcSrv.Register(ipc.MethodSessionTestWAV, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p ipc.TestWAVParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		cfgMu.Lock()
+		ch := cfg.Channel
+		multi := append([]string(nil), cfg.Multi...)
+		cfgMu.Unlock()
+		if p.Channel != "" {
+			ch = p.Channel
+		}
+		provCSV := ch
+		if ch == "all" {
+			provCSV = strings.Join(multi, ",")
+		}
+		var e2e diagControllerE2EResult
+		if err := runControllerE2EProbe(dataDir, p.WAVPath, provCSV, &e2e); err != nil {
+			return e2e, err
+		}
+		return e2e, nil
 	})
 	ipcSrv.Register(ipc.MethodSessionCommitPending, func(ctx context.Context, _ json.RawMessage) (any, error) {
 		txt := ctl.PendingTranscript()
@@ -732,30 +977,98 @@ func runDesktopApp(args []string) error {
 		ctl.DismissPendingCommit()
 		return map[string]any{"dismissed": had}, nil
 	})
+	ipcSrv.Register(ipc.MethodMicList, func(_ context.Context, _ json.RawMessage) (any, error) {
+		mics, err := audio.ListMicrophones()
+		cfgMu.Lock()
+		curMic := cfg.Mic
+		cfgMu.Unlock()
+		return map[string]any{
+			"configured_mic": curMic,
+			"active_device":  capture.ActiveDeviceID(),
+			"microphones":    mics,
+		}, err
+	})
+	ipcSrv.Register(ipc.MethodSettingsSetMic, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p ipc.SetMicParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		target := strings.TrimSpace(p.Mic)
+		resolvedName := "系统默认麦克风"
+		if strings.EqualFold(target, "default") || target == "" {
+			target = ""
+		} else if dev, ok := audio.ResolveMicrophone(target); ok {
+			target = dev.ID
+			resolvedName = dev.Name
+		} else {
+			return nil, fmt.Errorf("microphone %q not found (run 'vkctl mics' to list)", p.Mic)
+		}
+		applyAndSaveSettings(func(s *settings.Settings) {
+			s.Mic = target
+		})
+		if settingsWin != nil {
+			settingsWin.Update(func() {
+				settingsState.SelectedMicID.Set(target)
+				settingsState.SelectedMic.Set(resolvedName)
+			})
+		}
+		return map[string]any{"mic": target, "name": resolvedName}, nil
+	})
 	ipcSrv.Register(ipc.MethodSessionStatus, func(_ context.Context, _ json.RawMessage) (any, error) {
 		pt := ctl.PendingTranscript()
+		mics, _ := audio.ListMicrophones()
+		cfgMu.Lock()
+		curCfg := cfg
+		cfgMu.Unlock()
 		return map[string]any{
-			"version":         AppVersion,
-			"mode":            ctl.Mode().String(),
-			"recording":       ctl.IsRecording(),
-			"channel":         cfg.Channel,
-			"pending_confirm": pt != "",
-			"pending_text":    pt,
+			"version":          AppVersion,
+			"os":               runtime.GOOS,
+			"arch":             runtime.GOARCH,
+			"mode":             ctl.Mode().String(),
+			"recording":        ctl.IsRecording(),
+			"paused":           pausedAtomic.Load(),
+			"channel":          curCfg.Channel,
+			"multi":            curCfg.Multi,
+			"pick_mode":        curCfg.Channel == "all",
+			"streaming":        curCfg.Streaming,
+			"live_text":        curCfg.LiveText,
+			"silence_stop":     curCfg.SilenceStop,
+			"hold_key":         curCfg.HoldDisplayName(),
+			"tap_key":          curCfg.TapDisplayName(),
+			"hook_installed":   platform.IsHotkeyHookActive(),
+			"configured_mic":   curCfg.Mic,
+			"microphone_count": len(mics),
+			"rows":             ctl.Rows(),
+			"selected":         ctl.SelectedIndex(),
+			"pending_confirm":  pt != "",
+			"pending_text":     pt,
+			"last_error":       ctl.LastError(),
 		}, nil
 	})
 	reloadFn := func(_ context.Context, _ json.RawMessage) (any, error) {
 		if latestCfg, lerr := settings.LoadSettings(dataDir); lerr == nil {
+			cfgMu.Lock()
 			cfg = latestCfg
+			cfgMu.Unlock()
+			capture.SetDeviceID(latestCfg.Mic)
+			ctl.UpdateSettings(buildControllerSettings(latestCfg))
 			if hm != nil {
-				hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+				hm.SetConfig(buildHotkeyConfigFromSettings(latestCfg))
 			}
 		}
-		pList, _, wList := loadAllProviders()
+		cfgMu.Lock()
+		curCfg := cfg
+		cfgMu.Unlock()
+		pList, cInfos, wList := loadAllProviders(curCfg)
+		chanInfos = cInfos
 		ctl.SetProviders(pList)
 		if settingsWin != nil {
 			settingsWin.Update(func() {
 				settingsState.Plugins.Set(wList)
 			})
+		}
+		if rebuildTrayFn != nil {
+			mygo.RunOnMain(rebuildTrayFn)
 		}
 		return map[string]any{"reloaded": true, "providers": len(pList)}, nil
 	}
@@ -768,6 +1081,16 @@ func runDesktopApp(args []string) error {
 		}
 		enqueueDeepLink(spec)
 		return map[string]any{"queued": true}, nil
+	})
+	ipcSrv.Register(ipc.MethodDaemonQuit, func(_ context.Context, _ json.RawMessage) (any, error) {
+		appQuitting.Store(true)
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			mygo.RunOnMain(func() {
+				mygo.App.Quit()
+			})
+		}()
+		return map[string]any{"quitting": true}, nil
 	})
 	_ = ipcSrv.Start(appCtx)
 	defer ipcSrv.Close()
@@ -795,41 +1118,244 @@ func runDesktopApp(args []string) error {
 	mygo.App.WhenReady(func() {
 		_ = mygo.App.RegisterURLScheme("voicekey")
 
+		cfgMu.Lock()
+		initSoundOn := cfg.SoundEnabled
+		cfgMu.Unlock()
+		soundMu.Lock()
+		soundPlayer = audio.NewSoundCuePlayer(initSoundOn)
+		soundMu.Unlock()
+
 		hudOpts := vkui.HudWindowOptions()
 		hudOpts.Hidden = true
 		hudOpts.Content = ui.View(vkui.HudView(hudState))
 		hudWin = mygo.NewWindow(hudOpts)
+		vkui.PositionHudWindow(hudWin)
 
-		pickOpts := vkui.PickWindowOptions(3)
+		pickOpts := vkui.PickWindowOptions(len(cfg.Multi))
 		pickOpts.Hidden = true
 		pickOpts.Content = ui.View(vkui.PickView(pickState, func(idx int) {
-			_ = ctl.ChooseCandidate(appCtx, idx)
+			go func() {
+				_ = ctl.ChooseCandidate(appCtx, idx)
+			}()
 		}, func() {
-			ctl.CancelSession()
+			go ctl.CancelSession()
 		}))
 		pickWin = mygo.NewWindow(pickOpts)
+		vkui.PositionPickWindow(pickWin, platform.CaretRect{}, false, len(cfg.Multi))
 
+		// Background live microphone level meter ONLY when Settings is visible on Audio / Onboarding Step 2
+		// and no active dictation session is using capture!
+		var meterMu sync.Mutex
+		var meterCap *audio.MyGoCapture
+		stopMeter := func() {
+			meterMu.Lock()
+			mc := meterCap
+			meterCap = nil
+			meterMu.Unlock()
+			if mc != nil {
+				_ = mc.Stop()
+			}
+			if settingsWin != nil {
+				settingsWin.Update(func() {
+					settingsState.MicLevel.Set(0)
+				})
+			}
+		}
+		syncMeterPreviewFn = func() {
+			if settingsWin == nil || !settingsWin.IsVisible() || ctl.IsRecording() || ctl.Mode() != controller.ModeIdle {
+				stopMeter()
+				return
+			}
+			page := settingsState.ActivePage.Peek()
+			need := page == vkui.PageAudio || (page == vkui.PageOnboarding && settingsState.OnboardingStep.Peek() == 1)
+			if !need {
+				stopMeter()
+				return
+			}
+			meterMu.Lock()
+			if meterCap != nil {
+				meterMu.Unlock()
+				return
+			}
+			cfgMu.Lock()
+			micID := cfg.Mic
+			cfgMu.Unlock()
+			mc := audio.NewMyGoCapture(micID)
+			meterCap = mc
+			meterMu.Unlock()
+
+			go func() {
+				var lastUI time.Time
+				if err := mc.Start(appCtx, func(_ []int16, lvl float32) {
+					if ctl.IsRecording() || ctl.Mode() != controller.ModeIdle {
+						stopMeter()
+						return
+					}
+					if time.Since(lastUI) >= 45*time.Millisecond && settingsWin != nil {
+						lastUI = time.Now()
+						settingsWin.Update(func() {
+							settingsState.MicLevel.Set(lvl)
+						})
+					}
+				}); err != nil {
+					meterMu.Lock()
+					if meterCap == mc {
+						meterCap = nil
+					}
+					meterMu.Unlock()
+				}
+			}()
+		}
+
+		// Wire EVERY SettingsState callback to live persistence, Controller, HotkeyMachine, and Tray!
+		settingsState.OnPageChanged = func(_ vkui.SettingsPage) {
+			if hm != nil {
+				hm.SetRecording(false, false)
+			}
+			settingsState.RecordingHotkey.Set("")
+			syncMeterPreviewFn()
+		}
+		settingsState.OnSelectEngine = func(id string) {
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Channel = id
+			})
+		}
+		settingsState.OnMultiChannelsChange = func(ids []string) {
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Multi = append([]string(nil), ids...)
+			})
+			_, _ = reloadFn(appCtx, nil)
+		}
+		settingsState.OnSettingsSync = func() {
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Channel = settingsState.ActiveEngine.Peek()
+				s.Streaming = settingsState.StreamTyping.Peek()
+				s.LiveText = settingsState.LiveText.Peek()
+				s.SilenceStop = settingsState.SilenceStop.Peek()
+				s.Silence = settingsState.PostSpeechSeconds.Peek()
+				s.SoundEnabled = settingsState.SoundEnabled.Peek()
+				s.LowerSystemVolume = settingsState.VolumeDucking.Peek()
+				s.LowerSystemVolumePercent = int(settingsState.VolumeReduction.Peek())
+				s.StripPunctuation = settingsState.StripPunctuation.Peek()
+				s.AddTrailingSpace = settingsState.AddTrailing.Peek()
+				if settingsState.JevEnabled.Peek() {
+					if s.Jev.Mode == jev.ModeOff {
+						s.Jev.Mode = jev.ModeOfficial
+					}
+				} else {
+					s.Jev.Mode = jev.ModeOff
+				}
+				s.Jev.SelectionWaitMS = uint64(settingsState.JevWaitMS.Peek())
+				s.Jev.SelectionThreshold = jev.SelectionThreshold(settingsState.JevThreshold.Peek())
+			})
+		}
+		settingsState.OnSelectHoldPreset = func(holdID, holdName string) {
+			if hm != nil {
+				hm.SetRecording(false, false)
+			}
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.HoldKey = holdID
+				s.HoldCombo = nil
+			})
+			settingsState.HoldKeyName.Set(holdName)
+		}
+		settingsState.OnStartRecordHotkey = func(isHold bool) {
+			if hm != nil {
+				hm.SetRecording(true, isHold)
+			}
+		}
+		settingsState.OnCancelRecordHotkey = func() {
+			if hm != nil {
+				hm.SetRecording(false, false)
+			}
+		}
+		settingsState.OnSelectMic = func(deviceID, _ string) {
+			stopMeter()
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Mic = deviceID
+			})
+			syncMeterPreviewFn()
+		}
+		settingsState.OnRefreshMics = func() {
+			if mics, merr := audio.ListMicrophones(); merr == nil {
+				settingsState.AvailableMics.Set(mics)
+			}
+			stopMeter()
+			syncMeterPreviewFn()
+		}
+		settingsState.OnPreviewSound = func() {
+			soundMu.Lock()
+			sp := soundPlayer
+			soundMu.Unlock()
+			if sp != nil {
+				wasOn := sp.Enabled()
+				sp.SetEnabled(true)
+				sp.Play(audio.SoundStart)
+				if !wasOn {
+					time.AfterFunc(200*time.Millisecond, func() {
+						sp.SetEnabled(settingsState.SoundEnabled.Peek())
+					})
+				}
+			}
+		}
+		settingsState.OnRequestPermission = func() {
+			granted := backend.RequestAccessibility()
+			settingsState.PermGranted.Set(granted)
+		}
+		settingsState.OnCompleteOnboarding = func() {
+			stopMeter()
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Onboarded = true
+			})
+		}
 		settingsState.OnOpenAtLoginChanged = func(open bool) {
 			_ = mygo.App.SetOpenAtLogin(open)
-			cfg.Autostart = open
-			_ = settings.SaveSettings(dataDir, cfg)
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Autostart = open
+			})
 		}
 		settingsState.OnThemeChanged = func(th string) {
-			cfg.Theme = th
-			_ = settings.SaveSettings(dataDir, cfg)
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.Theme = th
+			})
 		}
 		settingsState.OnStartCompare = func() {
+			stopMeter()
 			settingsState.Comparing.Set(true)
-			_ = ctl.StartCompare(appCtx, nil)
+			go func() {
+				if err := ctl.StartCompare(appCtx, nil); err != nil && settingsWin != nil {
+					settingsWin.Update(func() {
+						settingsState.Comparing.Set(false)
+					})
+				}
+			}()
 		}
 		settingsState.OnStopCompare = func() {
 			settingsState.Comparing.Set(false)
-			_ = ctl.StopRecording(appCtx)
+			go func() {
+				_ = ctl.StopRecording(appCtx)
+			}()
 		}
 		settingsState.OnSaveCookie = func(accountID, cookie string) {
 			_ = accStore.Set(accountID, cookie)
-			pList, _, _ := loadAllProviders()
-			ctl.SetProviders(pList)
+			if accountID == "qwenapp" {
+				ok := accStore.Has(settings.QwenAppLogin)
+				settingsState.QwenApp.LoggedIn.Set(ok)
+				if ok {
+					settingsState.QwenApp.Status.Set("已保存并验证 Cookie")
+				} else {
+					settingsState.QwenApp.Status.Set("缺少 tongyi_sso_ticket")
+				}
+			} else if accountID == "bageshuo" {
+				ok := accStore.Has(settings.BageshuoLogin)
+				settingsState.Bageshuo.LoggedIn.Set(ok)
+				if ok {
+					settingsState.Bageshuo.Status.Set("已保存并验证 Cookie")
+				} else {
+					settingsState.Bageshuo.Status.Set("缺少必需 Cookie")
+				}
+			}
+			_, _ = reloadFn(appCtx, nil)
 		}
 		settingsState.OnOpenWebLogin = func(acc *vkui.AccountState) {
 			if acc == nil {
@@ -853,8 +1379,7 @@ func runDesktopApp(args []string) error {
 				vkui.PollAccountCookies(acc, stopPoll, time.Second)
 				if cVal := acc.Cookie.Peek(); cVal != "" {
 					_ = accStore.Set(acc.ID, cVal)
-					pList, _, _ := loadAllProviders()
-					ctl.SetProviders(pList)
+					_, _ = reloadFn(appCtx, nil)
 					loginWin.Update(func() { loginWin.Close() })
 				}
 			}()
@@ -892,116 +1417,152 @@ func runDesktopApp(args []string) error {
 		}
 
 		setOpts := vkui.SettingsWindowOptions()
-		setOpts.Hidden = cfg.Onboarded
+		setOpts.Hidden = cfg.Onboarded || trayOnlyFlag
 		setOpts.Content = ui.View(vkui.SettingsView(settingsState))
 		settingsWin = mygo.NewWindow(setOpts)
 		settingsWin.OnClose(func(e *mygo.CloseEvent) {
+			if appQuitting.Load() {
+				return
+			}
 			e.PreventDefault()
+			stopMeter()
+			if hm != nil {
+				hm.SetRecording(false, false)
+			}
+			settingsState.RecordingHotkey.Set("")
+			if ctl.Mode() == controller.ModeCompare {
+				ctl.CancelSession()
+				settingsState.Comparing.Set(false)
+			}
 			settingsWin.Hide()
 		})
 
 		var tray *mygo.Tray
-		var paused bool
-		rebuildTray := func() {
-			if tray == nil {
-				return
-			}
-			menu := vkui.BuildTrayMenu("VoiceKey 就绪", chanInfos, cfg.Channel, paused, vkui.TrayCallbacks{
+		makeTrayCallbacks := func() vkui.TrayCallbacks {
+			return vkui.TrayCallbacks{
 				OnSelectChannel: func(id string) {
-					cfg.Channel = id
-					_ = settings.SaveSettings(dataDir, cfg)
-					ctl.UpdateSettings(controller.Settings{
-						ActiveProviderID:  cfg.Channel,
-						MultiProviderIDs:  cfg.Multi,
-						PickMode:          cfg.Channel == "all",
-						StreamTyping:      cfg.Streaming,
-						PostSpeechSilence: time.Duration(cfg.Silence * float64(time.Second)),
-						VolumeDuckEnabled: cfg.LowerSystemVolume,
-						VolumeFraction:    cfg.RetainedSystemVolumeFraction(),
-						JevEnabled:        cfg.Jev.Mode != jev.ModeOff,
-						PickGrace:         time.Duration(cfg.Jev.SelectionWaitMS) * time.Millisecond,
+					applyAndSaveSettings(func(s *settings.Settings) {
+						s.Channel = id
 					})
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.ActiveEngine.Set(id)
+						})
+					}
 				},
 				OnTogglePause: func(p bool) {
-					paused = p
+					pausedAtomic.Store(p)
 					if hm != nil {
 						hm.SetPaused(p)
 					}
+					if rebuildTrayFn != nil {
+						rebuildTrayFn()
+					}
 				},
 				OnOpenSettings: func() {
-					settingsWin.Show()
-					settingsWin.Focus()
+					if settingsWin != nil {
+						settingsWin.Show()
+						settingsWin.Focus()
+						syncMeterPreviewFn()
+					}
 				},
 				OnQuit: func() {
+					appQuitting.Store(true)
+					stopMeter()
 					mygo.App.Quit()
 				},
-			})
+			}
+		}
+
+		rebuildTrayFn = func() {
+			if tray == nil {
+				return
+			}
+			cfgMu.Lock()
+			curCfg := cfg
+			cfgMu.Unlock()
+			p := pausedAtomic.Load()
+			menu := vkui.BuildTrayMenu(trayStatusHeading(curCfg, p), chanInfos, curCfg.Channel, p, makeTrayCallbacks())
 			tray.SetMenu(menu)
 		}
 
-		tray, _ = vkui.NewAppTray(assets.TrayIconPNG, "VoiceKey 就绪", chanInfos, cfg.Channel, paused, vkui.TrayCallbacks{
-			OnSelectChannel: func(id string) {
-				cfg.Channel = id
-				_ = settings.SaveSettings(dataDir, cfg)
-				rebuildTray()
-			},
-			OnTogglePause: func(p bool) {
-				paused = p
-				if hm != nil {
-					hm.SetPaused(p)
+		tray, _ = vkui.NewAppTray(
+			assets.TrayIconPNG,
+			trayStatusHeading(cfg, false),
+			chanInfos,
+			cfg.Channel,
+			false,
+			makeTrayCallbacks(),
+		)
+
+		// Drain hotkey events asynchronously off the OS keyboard hook thread!
+		go func() {
+			for {
+				select {
+				case <-appCtx.Done():
+					return
+				case ev := <-hotEventCh:
+					switch ev.Kind {
+					case platform.HotRecorded:
+						if ev.Recorded != nil {
+							applyAndSaveSettings(func(s *settings.Settings) {
+								s.TapShortcut = &settings.Shortcut{
+									Code: ev.Recorded.Code,
+									Mods: ev.Recorded.Mods,
+									Name: ev.Recorded.Name,
+								}
+							})
+						}
+						if settingsWin != nil {
+							settingsWin.Update(func() {
+								settingsState.RecordingHotkey.Set("")
+								if ev.Recorded != nil {
+									settingsState.TapKeyName.Set(ev.Recorded.Name)
+								}
+							})
+						}
+						continue
+					case platform.HotRecordedHold:
+						if ev.RecordedHold != nil {
+							applyAndSaveSettings(func(s *settings.Settings) {
+								s.HoldKey = settings.CustomHold
+								s.HoldCombo = &settings.Combo{
+									Codes: append([]uint32(nil), ev.RecordedHold.Codes...),
+									Name:  ev.RecordedHold.Name,
+								}
+							})
+						}
+						if settingsWin != nil {
+							settingsWin.Update(func() {
+								settingsState.RecordingHotkey.Set("")
+								if ev.RecordedHold != nil {
+									settingsState.HoldKeyID.Set(settings.CustomHold)
+									settingsState.HoldKeyName.Set(ev.RecordedHold.Name)
+								}
+							})
+						}
+						continue
+					}
+					if pausedAtomic.Load() {
+						continue
+					}
+					if ev.Kind == platform.HotPress || ev.Kind == platform.HotLongPress || ev.Kind == platform.HotTap {
+						stopMeter()
+					}
+					_ = ctl.HandleHotEvent(appCtx, ev)
 				}
-				rebuildTray()
-			},
-			OnOpenSettings: func() {
-				settingsWin.Show()
-				settingsWin.Focus()
-			},
-			OnQuit: func() {
-				mygo.App.Quit()
-			},
-		})
+			}
+		}()
 
 		hm = platform.NewHotkeyMachine(runtime.GOOS == "windows", func(code uint32, down bool) {
-			_ = backend.InjectKey(code, down)
+			go func() {
+				_ = backend.InjectKey(code, down)
+			}()
 		}, func(ev platform.HotEvent) {
-			switch ev.Kind {
-			case platform.HotRecorded:
-				if ev.Recorded != nil {
-					cfg.TapShortcut = &settings.Shortcut{
-						Code: ev.Recorded.Code,
-						Mods: ev.Recorded.Mods,
-						Name: ev.Recorded.Name,
-					}
-					_ = settings.SaveSettings(dataDir, cfg)
-					hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
-					if settingsWin != nil {
-						settingsWin.Update(func() {
-							settingsState.TapKeyName.Set(ev.Recorded.Name)
-						})
-					}
-				}
-				return
-			case platform.HotRecordedHold:
-				if ev.RecordedHold != nil {
-					cfg.HoldKey = settings.CustomHold
-					cfg.HoldCombo = &settings.Combo{
-						Codes: append([]uint32(nil), ev.RecordedHold.Codes...),
-						Name:  ev.RecordedHold.Name,
-					}
-					_ = settings.SaveSettings(dataDir, cfg)
-					hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
-					if settingsWin != nil {
-						settingsWin.Update(func() {
-							settingsState.HoldKeyName.Set(ev.RecordedHold.Name)
-						})
-					}
-				}
-				return
+			select {
+			case hotEventCh <- ev:
+			default:
 			}
-			if paused {
-				return
-			}
-			_ = ctl.HandleHotEvent(appCtx, ev)
 		})
 		hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
 		syncHotkeyPicking()
@@ -1018,18 +1579,6 @@ func runDesktopApp(args []string) error {
 	})
 
 	return mygo.App.Run()
-}
-
-func ctlModeIsPick(snap controller.PickSnapshot) bool {
-	if snap.Recording {
-		return true
-	}
-	for _, r := range snap.Rows {
-		if r.State == controller.RowWait || r.State == controller.RowFinal {
-			return true
-		}
-	}
-	return false
 }
 
 func resolveProviderAuth(accStore *settings.AccountsStore, id string) string {

@@ -2,6 +2,42 @@
 
 基于 **`Go 1.27.3`** + **`egoist/mygo` 1.0 (`v1.0.0-beta.16`)** + **`tetratelabs/wazero` (`v1.12.0`)** 构建的全平台零 CGO 原生桌面语音输入产品。在不依赖任何 WebView 主界面、Node/Bun/Python 运行时或外部 C 动态库的前提下，单二进制完整承载 **9 路内置云端 ASR 引擎**、**`Jev` 多通道智能择优**、**`group/<id>` 故障转移路由组**、**四端零 CGO 原生热键与流式注入** 以及 **仿 `yetone/magpie` 的安全沙盒 WASM 语音插件生态**。
 
+
+## Native UI & Real-Time Streaming Display (`egoist/mygo` Pure-Go `@2x`)
+
+VoiceKey renders crisp, zero-focus-stealing native desktop overlays (`DisableFocus: true`, active monitor `WorkArea` / caret-aware placement) and reactive Settings pages via `egoist/mygo/ui`:
+
+| Live Streaming HUD Pill (`▍` Tail-Window + Waveform) | Focus/Caret Safety Hold (2-Line Pending Confirm) |
+| :---: | :---: |
+| ![HUD Live Streaming](docs/screenshots/01-hud-streaming-live.png) | ![HUD Pending Confirm](docs/screenshots/02-hud-pending-confirm.png) |
+
+| Multi-Channel Concurrent Streaming Picker (`channel: "all"`) | Live 6-Engine Latency & Dynamic Correction Compare |
+| :---: | :---: |
+| ![Multi-Channel Pick](docs/screenshots/03-pick-multichannel-stream.png) | ![Multi-Channel Compare](docs/screenshots/04-settings-stream-compare.png) |
+
+| Recognition Engines, Multi-Channel Selector & Stream-Diff | WASM ABI v1 Sandbox Plugins & Smart Failover Routing |
+| :---: | :---: |
+| ![Recognition & Stream-Diff](docs/screenshots/05-settings-recognize-streaming.png) | ![WASM Plugins & Routing](docs/screenshots/06-settings-plugins-routing.png) |
+
+## Headless Real-Machine Diagnostics & IPC Automation CLI (`voicekey diag` / `vkctl`)
+
+Verify real hardware audio capture (WASAPI / CoreAudio / PulseAudio), low-level hotkey hook installation & `<50µs` async dispatch, per-slot isolated Opus 80B CBR + `wazero` WASM sandboxing, and multi-channel cloud streaming E2E **headlessly without GUI popups or stealing desktop focus**:
+
+```bash
+# Full headless hardware + live multi-channel ASR E2E diagnostic report (JSON)
+voicekey diag --json --test-mic-ms 450 --test-hook-ms 200 --live-asr sample_16k.wav --providers doubao,qwen
+
+# Inspect running desktop daemon status, enumerate microphones, and switch mic / channels live via IPC
+vkctl status
+vkctl mics
+vkctl set-mic "Microphone Array"
+vkctl set-channel all --multi doubao,qwen,iflytek
+vkctl test-wav sample_16k.wav --channel all
+vkctl sim-tap
+vkctl pick 1
+vkctl quit
+```
+
 ## 核心特性
 
 1. **100% `CGO_ENABLED=0` 单二进制跨六端直出**

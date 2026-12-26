@@ -106,31 +106,40 @@ type RoutingGroup struct {
 	Channels []string `json:"channels"`
 }
 
-// Settings is 100% camelCase JSON compatible with app/src-tauri/src/settings.rs.
+// Settings is 100% camelCase JSON compatible with app/src-tauri/src/settings.rs
+// and preserves extended desktop fields across round-trip saves.
 type Settings struct {
-	Channel                  string         `json:"channel"`
-	HoldKey                  string         `json:"holdKey"`
-	HoldCombo                *Combo         `json:"holdCombo"`
-	TapShortcut              *Shortcut      `json:"tapShortcut"`
-	Silence                  float64        `json:"silence"`
-	SilenceStop              bool           `json:"silenceStop"`
-	Streaming                bool           `json:"streaming"`
-	LiveText                 bool           `json:"liveText"`
-	Mic                      string         `json:"mic"`
-	Multi                    []string       `json:"multi"`
-	LastPick                 *string        `json:"lastPick"`
-	PickCounts               map[string]int `json:"pickCounts"`
-	SoundEnabled             bool           `json:"soundEnabled"`
-	SoundStart               string         `json:"soundStart"`
-	SoundProcessing          string         `json:"soundProcessing"`
-	SoundError               string         `json:"soundError"`
-	Autostart                bool           `json:"autostart"`
-	Theme                    string         `json:"theme"`
-	LowerSystemVolume        bool           `json:"lowerSystemVolume"`
-	LowerSystemVolumePercent int            `json:"lowerSystemVolumePercent"`
-	Onboarded                bool           `json:"onboarded"`
-	Jev                      jev.Config     `json:"jev"`
-	RoutingGroups            []RoutingGroup `json:"routingGroups,omitempty"`
+	Channel                  string          `json:"channel"`
+	HoldKey                  string          `json:"holdKey"`
+	HoldCombo                *Combo          `json:"holdCombo"`
+	TapShortcut              *Shortcut       `json:"tapShortcut"`
+	Silence                  float64         `json:"silence"`
+	SilenceStop              bool            `json:"silenceStop"`
+	Streaming                bool            `json:"streaming"`
+	LiveText                 bool            `json:"liveText"`
+	Mic                      string          `json:"mic"`
+	Multi                    []string        `json:"multi"`
+	PickPanelStart           string          `json:"pickPanelStart,omitempty"`
+	PickPanelLastExpanded    bool            `json:"pickPanelLastExpanded,omitempty"`
+	LastPick                 *string         `json:"lastPick"`
+	PickCounts               map[string]int  `json:"pickCounts"`
+	SoundEnabled             bool            `json:"soundEnabled"`
+	SoundStart               string          `json:"soundStart"`
+	SoundProcessing          string          `json:"soundProcessing"`
+	SoundError               string          `json:"soundError"`
+	Autostart                bool            `json:"autostart"`
+	Theme                    string          `json:"theme"`
+	LowerSystemVolume        bool            `json:"lowerSystemVolume"`
+	LowerSystemVolumePercent int             `json:"lowerSystemVolumePercent"`
+	Onboarded                bool            `json:"onboarded"`
+	Jev                      jev.Config      `json:"jev"`
+	LLM                      json.RawMessage `json:"llm,omitempty"`
+	HistoryEnabled           bool            `json:"historyEnabled"`
+	HistoryLimit             int             `json:"historyLimit,omitempty"`
+	StripPunctuation         bool            `json:"stripPunctuation"`
+	AddTrailingSpace         bool            `json:"addTrailingSpace,omitempty"`
+	ForcePasteWithoutTarget  bool            `json:"forcePasteWithoutTarget"`
+	RoutingGroups            []RoutingGroup  `json:"routingGroups,omitempty"`
 }
 
 // DefaultSettings returns defaults matching settings.rs::Settings::default().
@@ -162,6 +171,7 @@ func DefaultSettings() Settings {
 		LowerSystemVolumePercent: LowerSystemVolumePercentDefault,
 		Onboarded:                false,
 		Jev:                      jev.DefaultConfig(),
+		HistoryLimit:             20,
 	}
 }
 
@@ -204,11 +214,55 @@ func (s *Settings) Sanitize() {
 	if len(s.Multi) < 2 {
 		s.Multi = []string{"doubao", "wetype", "qwen", "baidu", "sogou", "iflytek", "chatterfly"}
 	}
+	if s.HistoryLimit <= 0 {
+		s.HistoryLimit = 20
+	}
 }
 
 // RetainedSystemVolumeFraction maps reduction percent to retained fraction (1 - percent/100).
 func (s *Settings) RetainedSystemVolumeFraction() float32 {
 	return 1.0 - float32(s.LowerSystemVolumePercent)/100.0
+}
+
+// HoldDisplayName returns a human-readable label for the configured Hold hotkey.
+func (s *Settings) HoldDisplayName() string {
+	if strings.EqualFold(s.HoldKey, CustomHold) && s.HoldCombo != nil && s.HoldCombo.Name != "" {
+		return s.HoldCombo.Name
+	}
+	switch strings.ToLower(strings.TrimSpace(s.HoldKey)) {
+	case "rightalt", "ralt", "rightoption":
+		if runtime.GOOS == "darwin" {
+			return "右 ⌥"
+		}
+		return "右 Alt"
+	case "rightctrl", "rctrl":
+		return "右 Ctrl"
+	case "rightshift", "rshift":
+		return "右 Shift"
+	case "rightcmd", "rcmd":
+		return "右 ⌘"
+	case "rightwin", "rwin", "rightsuper", "rsuper":
+		return "右 Win"
+	case "leftalt", "lalt":
+		return "左 Alt"
+	case "fn", "globe":
+		return "Fn"
+	case "f13":
+		return "F13"
+	default:
+		return s.HoldKey
+	}
+}
+
+// TapDisplayName returns a human-readable label for the configured Tap shortcut.
+func (s *Settings) TapDisplayName() string {
+	if s.TapShortcut != nil && s.TapShortcut.Name != "" {
+		return s.TapShortcut.Name
+	}
+	if runtime.GOOS == "darwin" {
+		return "右 ⌘"
+	}
+	return "右 Ctrl"
 }
 
 // LoadSettings loads settings.json from dir (or DataDir() if dir is empty).
@@ -233,13 +287,34 @@ func LoadSettings(dir string) (Settings, error) {
 	return s, nil
 }
 
-// SaveSettings atomically writes settings.json to dir (or DataDir() if dir is empty).
+// SaveSettings atomically writes settings.json to dir (or DataDir() if dir is empty),
+// preserving any unknown/extended top-level JSON keys from an existing settings.json.
 func SaveSettings(dir string, s Settings) error {
 	if dir == "" {
 		dir = DataDir()
 	}
 	s.Sanitize()
-	return WriteJSONAtomic(filepath.Join(dir, "settings.json"), s, 0o600)
+	path := filepath.Join(dir, "settings.json")
+
+	merged := make(map[string]json.RawMessage)
+	if existing, err := os.ReadFile(path); err == nil && len(existing) > 0 {
+		_ = json.Unmarshal(existing, &merged)
+	}
+	curBytes, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	var curMap map[string]json.RawMessage
+	if err := json.Unmarshal(curBytes, &curMap); err != nil {
+		return err
+	}
+	for k, v := range curMap {
+		merged[k] = v
+	}
+	if len(s.RoutingGroups) == 0 {
+		delete(merged, "routingGroups")
+	}
+	return WriteJSONAtomic(path, merged, 0o600)
 }
 
 // WriteJSONAtomic writes pretty JSON to a temp file with perm and renames it atomically.

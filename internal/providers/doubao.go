@@ -260,7 +260,8 @@ func (p *DoubaoProvider) Manifest() vktypes.PluginManifest {
 		Audio: vktypes.AudioSpec{
 			Codec:      vktypes.CodecOpus,
 			SampleRate: 16000,
-			FrameMS:    20,
+			FrameMS:       20,
+			LeadSilenceMS: 200,
 			OpusApp:    vktypes.OpusAppVoIP,
 			Bitrate:    16000,
 			Complexity: 5,

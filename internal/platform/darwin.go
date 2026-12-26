@@ -1107,3 +1107,8 @@ func AvailableHoldKeys() []HoldKey {
 		{ID: "lalt", Code: 58, Name: "Left Option (⌥)"},
 	}
 }
+
+// IsHotkeyHookActive reports whether the macOS CGEventTap is currently active.
+func IsHotkeyHookActive() bool {
+	return darwinActiveTap.Load() != 0
+}

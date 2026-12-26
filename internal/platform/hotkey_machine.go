@@ -114,6 +114,8 @@ func ResolveHoldKeyCode(holdID string) (uint32, bool) {
 		"ralt":        "ralt",
 		"rightctrl":   "rctrl",
 		"rctrl":       "rctrl",
+		"rightshift":  "rshift",
+		"rshift":      "rshift",
 		"rightcmd":    "rcmd",
 		"rcmd":        "rcmd",
 		"rightwin":    "rwin",

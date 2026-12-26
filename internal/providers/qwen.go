@@ -287,7 +287,8 @@ func (p *QwenProvider) Manifest() vktypes.PluginManifest {
 		Audio: vktypes.AudioSpec{
 			Codec:      vktypes.CodecPCM16,
 			SampleRate: 16000,
-			FrameMS:    20,
+			FrameMS:       20,
+			LeadSilenceMS: 200,
 		},
 		Auth: vktypes.AuthSpec{Type: "none"},
 		Net:  vktypes.NetSpec{AllowedHosts: []string{"voice-input.qianwen.com"}},

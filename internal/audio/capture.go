@@ -6,6 +6,7 @@ package audio
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,11 +36,11 @@ const (
 
 // DeviceInfo describes an available microphone device.
 type DeviceInfo struct {
-	ID         string
-	Name       string
-	Channels   int
-	SampleRate int
-	IsDefault  bool
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Channels   int    `json:"channels"`
+	SampleRate int    `json:"sample_rate"`
+	IsDefault  bool   `json:"is_default"`
 }
 
 // ListMicrophones enumerates microphone input devices using mygo's zero-CGO audiocapture plugin.
@@ -62,6 +63,51 @@ func ListMicrophones() ([]DeviceInfo, error) {
 		})
 	}
 	return out, nil
+}
+
+
+// IsVirtualLoopbackName reports whether a microphone display name looks like a virtual audio cable
+// or loopback sink (e.g. VB-Audio CABLE Output, Stereo Mix, BlackHole) that outputs digital silence
+// when no application is actively routing audio into it.
+func IsVirtualLoopbackName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, kw := range []string{"cable output", "vb-audio virtual cable", "stereo mix", "立体声混音", "blackhole", "soundflower"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveMicrophone matches preferred against available microphones by exact ID, exact Name
+// (case-insensitive, for backward compatibility with original Rust VoiceKey settings.json),
+// or substring Name match.
+func ResolveMicrophone(preferred string) (DeviceInfo, bool) {
+	preferred = strings.TrimSpace(preferred)
+	if preferred == "" || strings.EqualFold(preferred, "default") {
+		return DeviceInfo{}, false
+	}
+	devs, err := ListMicrophones()
+	if err != nil {
+		return DeviceInfo{}, false
+	}
+	for _, d := range devs {
+		if d.ID == preferred {
+			return d, true
+		}
+	}
+	for _, d := range devs {
+		if strings.EqualFold(d.Name, preferred) {
+			return d, true
+		}
+	}
+	lower := strings.ToLower(preferred)
+	for _, d := range devs {
+		if strings.Contains(strings.ToLower(d.Name), lower) {
+			return d, true
+		}
+	}
+	return DeviceInfo{}, false
 }
 
 // Capture streams 320-sample (20 ms) 16 kHz mono PCM16 frames and normalized level readings.
@@ -247,18 +293,21 @@ func (p *LeadPacer) Reset() {
 	p.mu.Unlock()
 }
 
-// MyGoCapture wraps github.com/egoist/mygo/plugins/audiocapture with PresetSpeech
-// and exact 320-sample (20 ms) frame slicing.
+// MyGoCapture wraps github.com/egoist/mygo/plugins/audiocapture with PresetSpeech,
+// exact 320-sample (20 ms) frame slicing, and automatic default-microphone fallback
+// when a configured DeviceID is unplugged or unavailable.
 type MyGoCapture struct {
 	DeviceID string
 	Backend  audiocapture.Backend // optional override for testing
 
-	mu          sync.Mutex
-	rec         *audiocapture.Recorder
-	running     bool
-	sink        func(pcm []int16, level float32)
-	watchGen    uint64
-	watchCancel context.CancelFunc
+	mu           sync.Mutex
+	rec          *audiocapture.Recorder
+	running      bool
+	activeDevice string
+	fallbackUsed bool
+	sink         func(pcm []int16, level float32)
+	watchGen     uint64
+	watchCancel  context.CancelFunc
 }
 
 // NewMyGoCapture constructs a microphone Capture using mygo's audiocapture plugin.
@@ -266,9 +315,32 @@ func NewMyGoCapture(deviceID string) *MyGoCapture {
 	return &MyGoCapture{DeviceID: deviceID}
 }
 
+// SetDeviceID updates the preferred microphone device ID for subsequent opens.
+func (c *MyGoCapture) SetDeviceID(deviceID string) {
+	c.mu.Lock()
+	c.DeviceID = deviceID
+	c.mu.Unlock()
+}
+
+// ActiveDeviceID returns the device ID used by the current or most recent open.
+func (c *MyGoCapture) ActiveDeviceID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeDevice
+}
+
+// FallbackUsed reports whether the last Start fell back to the default microphone.
+func (c *MyGoCapture) FallbackUsed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fallbackUsed
+}
+
 // Start opens and starts the microphone stream, emitting exact 320-sample frames.
 // If the stream is already running (e.g. from Prewarm), Start atomically replaces
 // the active frame sink and context watcher without reopening or dropping audio.
+// If a specific DeviceID was configured and fails to open/start, Start automatically
+// falls back once to the system default microphone (DeviceID="").
 func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level float32)) error {
 	c.mu.Lock()
 	if c.running {
@@ -279,51 +351,78 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 	}
 
 	c.sink = onFrame
-	var sliceMu sync.Mutex
-	pending := make([]int16, 0, FrameSamples*2)
-	var scratch []int16
+	preferredID := strings.TrimSpace(c.DeviceID)
+	if c.Backend == nil && preferredID != "" {
+		if resolved, ok := ResolveMicrophone(preferredID); ok {
+			preferredID = resolved.ID
+		}
+	}
+	backend := c.Backend
 
-	rec, err := audiocapture.Open(audiocapture.Options{
-		DeviceID:      c.DeviceID,
-		Backend:       c.Backend,
-		Format:        audiocapture.PresetSpeech,
-		FrameDuration: FrameDuration,
-		OnSamples: func(samples []float32, _ audiocapture.FrameInfo) {
-			sliceMu.Lock()
-			scratch = Float32ToPCM16(samples, scratch)
-			pending = append(pending, scratch...)
-			for len(pending) >= FrameSamples {
-				frame := make([]int16, FrameSamples)
-				copy(frame, pending[:FrameSamples])
-				remaining := copy(pending, pending[FrameSamples:])
-				pending = pending[:remaining]
-				level, _ := ComputeLevelDBFS(frame)
-				sliceMu.Unlock()
+	openAndStart := func(devID string) (*audiocapture.Recorder, error) {
+		var sliceMu sync.Mutex
+		pending := make([]int16, 0, FrameSamples*2)
+		var scratch []int16
 
-				c.mu.Lock()
-				cb := c.sink
-				c.mu.Unlock()
-				if cb != nil {
-					cb(frame, level)
-				}
+		rec, err := audiocapture.Open(audiocapture.Options{
+			DeviceID:      devID,
+			Backend:       backend,
+			Format:        audiocapture.PresetSpeech,
+			FrameDuration: FrameDuration,
+			OnSamples: func(samples []float32, _ audiocapture.FrameInfo) {
 				sliceMu.Lock()
-			}
-			sliceMu.Unlock()
-		},
-	})
+				scratch = Float32ToPCM16(samples, scratch)
+				pending = append(pending, scratch...)
+				for len(pending) >= FrameSamples {
+					frame := make([]int16, FrameSamples)
+					copy(frame, pending[:FrameSamples])
+					remaining := copy(pending, pending[FrameSamples:])
+					pending = pending[:remaining]
+					level, _ := ComputeLevelDBFS(frame)
+					sliceMu.Unlock()
+
+					c.mu.Lock()
+					cb := c.sink
+					c.mu.Unlock()
+					if cb != nil {
+						cb(frame, level)
+					}
+					sliceMu.Lock()
+				}
+				sliceMu.Unlock()
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := rec.Start(); err != nil {
+			_ = rec.Close()
+			return nil, err
+		}
+		return rec, nil
+	}
+
+	rec, err := openAndStart(preferredID)
+	usedFallback := false
+	activeDev := preferredID
+	if err != nil && preferredID != "" {
+		if fbRec, fbErr := openAndStart(""); fbErr == nil {
+			rec = fbRec
+			err = nil
+			usedFallback = true
+			activeDev = ""
+		}
+	}
 	if err != nil {
 		c.sink = nil
 		c.mu.Unlock()
 		return err
 	}
-	if err := rec.Start(); err != nil {
-		_ = rec.Close()
-		c.sink = nil
-		c.mu.Unlock()
-		return err
-	}
+
 	c.rec = rec
 	c.running = true
+	c.activeDevice = activeDev
+	c.fallbackUsed = usedFallback
 	c.armContextWatcherLocked(ctx)
 	c.mu.Unlock()
 	return nil

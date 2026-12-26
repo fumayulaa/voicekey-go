@@ -18,12 +18,48 @@ const (
 	MethodSessionStart          = "session.start"
 	MethodSessionStop           = "session.stop"
 	MethodSessionStatus         = "session.status"
+	MethodSessionSetChannel     = "session.set_channel"
+	MethodSessionSimHot         = "session.sim_hot"
+	MethodSessionPick           = "session.pick"
+	MethodSessionTestWAV        = "session.test_wav"
 	MethodSessionCommitPending  = "session.commit_pending"
 	MethodSessionDismissPending = "session.dismiss_pending"
 	MethodPluginReload          = "plugin.reload"
 	MethodPluginHotReload       = "plugin.hot_reload"
 	MethodPluginInstallDeeplink = "plugin.install_deeplink"
+	MethodMicList               = "mic.list"
+	MethodSettingsSetMic        = "settings.set_mic"
+	MethodDaemonQuit            = "daemon.quit"
 )
+
+// SetMicParams configures preferred microphone by ID, display name, or 'default'.
+type SetMicParams struct {
+	Mic string `json:"mic"`
+}
+
+// SetChannelParams configures active channel (and optional multi list) via IPC.
+type SetChannelParams struct {
+	Channel string   `json:"channel"`
+	Multi   []string `json:"multi,omitempty"`
+}
+
+// SimHotParams triggers hotkey events via IPC without touching physical keyboard focus.
+type SimHotParams struct {
+	Action string `json:"action"` // "tap", "hold", "cancel", "escape"
+	HoldMS int    `json:"hold_ms,omitempty"`
+}
+
+// PickParams drives candidate navigation/selection via IPC.
+type PickParams struct {
+	Key string `json:"key"` // "1".."9", "up", "down", "enter", "esc"
+}
+
+// TestWAVParams runs an end-to-end streaming recognition test on a 16kHz mono WAV file.
+type TestWAVParams struct {
+	WAVPath string `json:"wav_path"`
+	Channel string `json:"channel,omitempty"`
+	Fast    bool   `json:"fast,omitempty"`
+}
 
 // Request represents a JSON-RPC 2.0 request.
 type Request struct {
@@ -243,6 +279,9 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		return err
 	}
 	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
 
 	var rawParams json.RawMessage
 	if params != nil {

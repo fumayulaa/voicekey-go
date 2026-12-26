@@ -27,6 +27,7 @@ const (
 	wmSysKeyUp   = 0x0105
 	wmQuit       = 0x0012
 	emGetSel     = 0x00B0
+	pmRemove     = 0x0001
 
 	inputKeyboard    = 1
 	keyeventfKeyUp   = 0x0002
@@ -69,6 +70,10 @@ type kbdLLHookStruct struct {
 	flags       uint32
 	time        uint32
 	dwExtraInfo uintptr
+}
+
+type winPoint struct {
+	x, y int32
 }
 
 type winMsg struct {
@@ -127,15 +132,18 @@ var (
 	procUnhookWindowsHookEx   = user32.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx        = user32.NewProc("CallNextHookEx")
 	procGetMessageW           = user32.NewProc("GetMessageW")
+	procPeekMessageW          = user32.NewProc("PeekMessageW")
 	procTranslateMessage      = user32.NewProc("TranslateMessage")
 	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
 	procPostThreadMessageW    = user32.NewProc("PostThreadMessageW")
 	procSendInput             = user32.NewProc("SendInput")
+	procGetAsyncKeyState      = user32.NewProc("GetAsyncKeyState")
 	procMapVirtualKeyW        = user32.NewProc("MapVirtualKeyW")
 	procGetForegroundWindow   = user32.NewProc("GetForegroundWindow")
 	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
 	procGetWindowThreadPID    = user32.NewProc("GetWindowThreadProcessId")
 	procGetGUIThreadInfo      = user32.NewProc("GetGUIThreadInfo")
+	procClientToScreen        = user32.NewProc("ClientToScreen")
 	procSendMessageTimeoutW   = user32.NewProc("SendMessageTimeoutW")
 	procGetClassNameW         = user32.NewProc("GetClassNameW")
 	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
@@ -162,8 +170,9 @@ var (
 
 	winCallbackOnce         sync.Once
 	winLLCallbackPtr        uintptr
-	winClipOwnerOnce        sync.Once
-	winClipOwnerHWND        uintptr
+	winClipWorkerOnce       sync.Once
+	winClipJobCh            chan func(hwnd uintptr)
+	winClipInitErr          error
 	winHookMu               sync.Mutex
 	winActiveHook           HookFunc
 	winKeyDown              [256]bool
@@ -179,28 +188,65 @@ func initWinLLCallback() {
 	})
 }
 
-func ensureWinClipboardOwner() (uintptr, error) {
-	winClipOwnerOnce.Do(func() {
-		cls, _ := windows.UTF16PtrFromString("STATIC")
-		title, _ := windows.UTF16PtrFromString("VoiceKeyClipboardOwner")
-		hMod, _, _ := procGetModuleHandleW.Call(0)
-		hwnd, _, _ := procCreateWindowExW.Call(
-			0,
-			uintptr(unsafe.Pointer(cls)),
-			uintptr(unsafe.Pointer(title)),
-			0,
-			0, 0, 0, 0,
-			hwndMessage,
-			0,
-			hMod,
-			0,
-		)
-		winClipOwnerHWND = hwnd
+// runOnWinClipboardThread executes fn on a dedicated single OS thread that owns
+// the message-only clipboard HWND and pumps pending window messages, guaranteeing
+// Win32 thread-affinity invariants across SnapshotAndWrite and delayed Restore.
+func runOnWinClipboardThread(fn func(hwnd uintptr) error) error {
+	winClipWorkerOnce.Do(func() {
+		winClipJobCh = make(chan func(hwnd uintptr), 32)
+		ready := make(chan error, 1)
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			cls, _ := windows.UTF16PtrFromString("STATIC")
+			title, _ := windows.UTF16PtrFromString("VoiceKeyClipboardOwner")
+			hMod, _, _ := procGetModuleHandleW.Call(0)
+			hwnd, _, callErr := procCreateWindowExW.Call(
+				0,
+				uintptr(unsafe.Pointer(cls)),
+				uintptr(unsafe.Pointer(title)),
+				0,
+				0, 0, 0, 0,
+				hwndMessage,
+				0,
+				hMod,
+				0,
+			)
+			if hwnd == 0 {
+				ready <- fmt.Errorf("platform/windows: failed creating message-only clipboard owner window: %w", callErr)
+				return
+			}
+			ready <- nil
+
+			pumpMessages := func() {
+				var msg winMsg
+				for range 64 {
+					r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, pmRemove)
+					if r == 0 {
+						break
+					}
+					_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+					_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+				}
+			}
+
+			for job := range winClipJobCh {
+				pumpMessages()
+				job(hwnd)
+				pumpMessages()
+			}
+		}()
+		winClipInitErr = <-ready
 	})
-	if winClipOwnerHWND == 0 {
-		return 0, fmt.Errorf("platform/windows: failed creating message-only clipboard owner window")
+	if winClipInitErr != nil {
+		return winClipInitErr
 	}
-	return winClipOwnerHWND, nil
+	done := make(chan error, 1)
+	winClipJobCh <- func(hwnd uintptr) {
+		done <- fn(hwnd)
+	}
+	return <-done
 }
 
 func isNonHGlobalClipboardFormat(cf uint32) bool {
@@ -210,6 +256,11 @@ func isNonHGlobalClipboardFormat(cf uint32) bool {
 	default:
 		return cf >= 0x0300 && cf <= 0x03FF
 	}
+}
+
+// IsHotkeyHookActive reports whether the low-level keyboard hook is currently installed.
+func IsHotkeyHookActive() bool {
+	return winHookHandle.Load() != 0
 }
 
 func winLLKeyboardProc(code int32, wParam, lParam uintptr) uintptr {
@@ -286,17 +337,20 @@ func (b *windowsBackend) StartHotkeyListener(ctx context.Context, fn HookFunc) e
 	winActiveHook = fn
 	winHookMu.Unlock()
 
+	ready := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
 		tid, _, _ := procGetCurrentThreadID.Call()
 		hMod, _, _ := procGetModuleHandleW.Call(0)
-		hhk, _, _ := procSetWindowsHookExW.Call(whKeyboardLL, winLLCallbackPtr, hMod, 0)
+		hhk, _, callErr := procSetWindowsHookExW.Call(whKeyboardLL, winLLCallbackPtr, hMod, 0)
 		if hhk == 0 {
+			ready <- fmt.Errorf("platform/windows: SetWindowsHookExW(WH_KEYBOARD_LL) failed: %w", callErr)
 			return
 		}
 		winHookHandle.Store(hhk)
+		ready <- nil
 		defer func() {
 			winHookHandle.Store(0)
 			_, _, _ = procUnhookWindowsHookEx.Call(hhk)
@@ -317,7 +371,7 @@ func (b *windowsBackend) StartHotkeyListener(ctx context.Context, fn HookFunc) e
 			_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 		}
 	}()
-	return nil
+	return <-ready
 }
 
 func makeKeyInput(vk, scan uint16, flags uint32) winInput {
@@ -386,32 +440,52 @@ func winClipboardSeq() uint64 {
 	return uint64(seq)
 }
 
+func isWinKeyPhysicallyDown(vk uint16) bool {
+	st, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+	return uint16(st)&0x8000 != 0
+}
+
 func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	hwnd, err := ensureWinClipboardOwner()
-	if err != nil {
-		return err
-	}
 
 	leaseGen, writeSeq, err := b.clipLease.ExecutePasteLocked(
 		func(shouldSnapshot func(uint64) bool) ([]winClipboardEntry, uint64, error) {
-			return winSnapshotAndWriteClipboardLocked(hwnd, text, shouldSnapshot)
+			var snap []winClipboardEntry
+			var seq uint64
+			err := runOnWinClipboardThread(func(hwnd uintptr) error {
+				var ierr error
+				snap, seq, ierr = winSnapshotAndWriteClipboardLocked(hwnd, text, shouldSnapshot)
+				return ierr
+			})
+			return snap, seq, err
 		},
 	)
 	if err != nil {
 		return err
 	}
 
-	if sendErr := sendWinInputs([]winInput{
+	// Guard against residual Alt / Shift / Win modifier states (e.g. immediately after
+	// releasing Right Alt hold-to-talk) turning Ctrl+V into Ctrl+Alt+V (Paste Special).
+	inputs := make([]winInput, 0, 8)
+	for _, modVK := range []uint16{0xA4, 0xA5, 0xA0, 0xA1, 0x5B, 0x5C} {
+		if isWinKeyPhysicallyDown(modVK) {
+			inputs = append(inputs, makeKeyInput(modVK, 0, keyeventfKeyUp))
+		}
+	}
+	inputs = append(inputs,
 		makeKeyInput(vkControl, 0, 0),
 		makeKeyInput(vkV, 0, 0),
 		makeKeyInput(vkV, 0, keyeventfKeyUp),
 		makeKeyInput(vkControl, 0, keyeventfKeyUp),
-	}); sendErr != nil {
+	)
+
+	if sendErr := sendWinInputs(inputs); sendErr != nil {
 		_ = b.clipLease.CompleteRestore(leaseGen, writeSeq, func(expectedSeq uint64, orig []winClipboardEntry) error {
-			return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
+			return runOnWinClipboardThread(func(hwnd uintptr) error {
+				return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
+			})
 		})
 		return sendErr
 	}
@@ -423,30 +497,29 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 		case <-time.After(PasteRestoreDelay):
 		}
 		_ = b.clipLease.CompleteRestore(leaseGen, writeSeq, func(expectedSeq uint64, orig []winClipboardEntry) error {
-			return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
+			return runOnWinClipboardThread(func(hwnd uintptr) error {
+				return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
+			})
 		})
 	}()
 	return nil
 }
 
 func winOpenClipboardChecked(hwnd uintptr) error {
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 8; attempt++ {
 		r, _, callErr := procOpenClipboard.Call(hwnd)
 		if r != 0 {
 			return nil
 		}
-		if attempt == 4 {
+		if attempt == 7 {
 			return fmt.Errorf("platform/windows: OpenClipboard failed: %w", callErr)
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(12 * time.Millisecond)
 	}
 	return fmt.Errorf("platform/windows: OpenClipboard failed")
 }
 
 func winSnapshotAndWriteClipboardLocked(hwnd uintptr, text string, shouldSnapshot func(uint64) bool) ([]winClipboardEntry, uint64, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
 	if err := winOpenClipboardChecked(hwnd); err != nil {
 		return nil, 0, err
 	}
@@ -463,20 +536,22 @@ func winSnapshotAndWriteClipboardLocked(hwnd uintptr, text string, shouldSnapsho
 				break
 			}
 			fmtID = uint32(next)
+			// Skip GDI handle formats (CF_BITMAP, CF_ENHMETAFILE, CF_PALETTE): Windows
+			// automatically re-synthesizes CF_BITMAP from HGLOBAL CF_DIB / CF_DIBV5 on restore!
 			if isNonHGlobalClipboardFormat(fmtID) {
-				return nil, 0, ErrClipboardRichContentPreserved
+				continue
 			}
 			hData, _, _ := procGetClipboardData.Call(uintptr(fmtID))
 			if hData == 0 {
-				return nil, 0, ErrClipboardRichContentPreserved
+				continue
 			}
 			sz, _, _ := procGlobalSize.Call(hData)
 			if sz == 0 || totalBytes+sz > maxClipboardSnapshotBytes {
-				return nil, 0, ErrClipboardRichContentPreserved
+				continue
 			}
 			ptr, _, _ := procGlobalLock.Call(hData)
 			if ptr == 0 {
-				return nil, 0, ErrClipboardRichContentPreserved
+				continue
 			}
 			buf := make([]byte, sz)
 			copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), sz))
@@ -512,24 +587,16 @@ func winSnapshotAndWriteClipboardLocked(hwnd uintptr, text string, shouldSnapsho
 		_, _, _ = procGlobalFree.Call(hMem)
 		return nil, 0, fmt.Errorf("platform/windows: SetClipboardData failed: %w", setErr)
 	}
-	// Capture our exact post-write sequence number STRICTLY while still holding OpenClipboard(hwnd).
-	// EmptyClipboard/SetClipboardData already incremented the kernel sequence number under our lock;
-	// never re-read after CloseClipboard or we could misclaim an external concurrent copy.
 	postSeq := winClipboardSeq()
 	return saved, postSeq, nil
 }
 
 func winRestoreClipboardSnapshotIfSeq(hwnd uintptr, expectedSeq uint64, saved []winClipboardEntry) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
 	if err := winOpenClipboardChecked(hwnd); err != nil {
 		return err
 	}
 	defer procCloseClipboard.Call()
 
-	// Re-verify clipboard sequence number INSIDE OpenClipboard lock to eliminate TOCTOU race
-	// if the user pressed Ctrl+C just before restore opened the clipboard.
 	if winClipboardSeq() != expectedSeq {
 		return nil
 	}
@@ -577,7 +644,6 @@ func (b *windowsBackend) FrontApplication() FrontApp {
 		if ok, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&gui))); ok != 0 {
 			if gui.hwndFocus != 0 {
 				app.FocusHandle = gui.hwndFocus
-				// Query standard Win32 Edit/RichEdit selection offsets non-blockingly (25ms timeout).
 				var selStart, selEnd uint32
 				var msgRes uintptr
 				r, _, _ := procSendMessageTimeoutW.Call(
@@ -613,8 +679,38 @@ func (b *windowsBackend) RestoreFrontApp(app FrontApp) error {
 	return nil
 }
 
-func (b *windowsBackend) Caret() (CaretRect, bool) { return CaretRect{}, false }
-func (b *windowsBackend) Volume() VolumeBackend    { return b.vol }
+func (b *windowsBackend) Caret() (CaretRect, bool) {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return CaretRect{}, false
+	}
+	var pid uint32
+	tid, _, _ := procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if tid == 0 {
+		return CaretRect{}, false
+	}
+	var gui winGUIThreadInfo
+	gui.cbSize = uint32(unsafe.Sizeof(gui))
+	if ok, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&gui))); ok != 0 && gui.hwndCaret != 0 {
+		w := gui.rcCaret.right - gui.rcCaret.left
+		h := gui.rcCaret.bottom - gui.rcCaret.top
+		if w+h > 0 {
+			pt := winPoint{x: gui.rcCaret.left, y: gui.rcCaret.top}
+			if ok2, _, _ := procClientToScreen.Call(gui.hwndCaret, uintptr(unsafe.Pointer(&pt))); ok2 != 0 {
+				return CaretRect{
+					X:        float64(pt.x),
+					Y:        float64(pt.y),
+					W:        float64(w),
+					H:        float64(h),
+					Physical: true,
+				}, true
+			}
+		}
+	}
+	return CaretRect{}, false
+}
+
+func (b *windowsBackend) Volume() VolumeBackend { return b.vol }
 
 // IsTargetElevated checks whether the foreground window belongs to an elevated process (UIPI).
 func IsTargetElevated() bool {
@@ -835,14 +931,14 @@ var winModifiers = map[uint32]struct {
 	flag uint8
 	name string
 }{
-	0xA0: {ModShift, "Left Shift"},
-	0xA1: {ModShift, "Right Shift"},
-	0xA2: {ModCtrl, "Left Ctrl"},
-	0xA3: {ModCtrl, "Right Ctrl"},
-	0xA4: {ModAlt, "Left Alt"},
-	0xA5: {ModAlt, "Right Alt"},
-	0x5B: {ModMeta, "Left Win"},
-	0x5C: {ModMeta, "Right Win"},
+	0xA0: {ModShift, "左 Shift"},
+	0xA1: {ModShift, "右 Shift"},
+	0xA2: {ModCtrl, "左 Ctrl"},
+	0xA3: {ModCtrl, "右 Ctrl"},
+	0xA4: {ModAlt, "左 Alt"},
+	0xA5: {ModAlt, "右 Alt"},
+	0x5B: {ModMeta, "左 Win"},
+	0x5C: {ModMeta, "右 Win"},
 }
 
 func LookupModifier(code uint32) (uint8, string, bool) {
@@ -922,10 +1018,11 @@ func IsFunctionKey(code uint32) bool {
 
 func AvailableHoldKeys() []HoldKey {
 	return []HoldKey{
-		{ID: "ralt", Code: 0xA5, Name: "Right Alt"},
-		{ID: "rctrl", Code: 0xA3, Name: "Right Ctrl"},
-		{ID: "rwin", Code: 0x5C, Name: "Right Win"},
-		{ID: "lalt", Code: 0xA4, Name: "Left Alt"},
+		{ID: "ralt", Code: 0xA5, Name: "右 Alt"},
+		{ID: "rctrl", Code: 0xA3, Name: "右 Ctrl"},
+		{ID: "rshift", Code: 0xA1, Name: "右 Shift"},
+		{ID: "rwin", Code: 0x5C, Name: "右 Win"},
+		{ID: "lalt", Code: 0xA4, Name: "左 Alt"},
 		{ID: "f13", Code: 0x7C, Name: "F13"},
 	}
 }

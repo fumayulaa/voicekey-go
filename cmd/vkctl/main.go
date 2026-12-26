@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fumayulaa/voicekey-go/internal/ipc"
@@ -16,7 +18,7 @@ func main() {
 	var dataDir string
 	var timeoutMS int
 	flag.StringVar(&dataDir, "data-dir", "", "Override VoiceKey data directory")
-	flag.IntVar(&timeoutMS, "timeout-ms", 2000, "IPC RPC timeout in milliseconds")
+	flag.IntVar(&timeoutMS, "timeout-ms", 15000, "IPC RPC timeout in milliseconds")
 	flag.Parse()
 
 	if dataDir != "" {
@@ -26,7 +28,7 @@ func main() {
 
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] <toggle|start|stop|status|commit-pending|dismiss-pending|reload|deeplink URL>")
+		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|reload|quit|deeplink URL>")
 		os.Exit(2)
 	}
 
@@ -47,12 +49,79 @@ func main() {
 		method = ipc.MethodSessionStop
 	case "status":
 		method = ipc.MethodSessionStatus
+	case "mics", "list-mics":
+		method = ipc.MethodMicList
+	case "set-mic":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: vkctl set-mic <device-id|name-substring|default>")
+			os.Exit(2)
+		}
+		method = ipc.MethodSettingsSetMic
+		params = ipc.SetMicParams{Mic: strings.Join(args[1:], " ")}
+	case "set-channel":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: vkctl set-channel <channel-id> [--multi doubao,qwen,...]")
+			os.Exit(2)
+		}
+		p := ipc.SetChannelParams{Channel: args[1]}
+		for i := 2; i < len(args); i++ {
+			if args[i] == "--multi" && i+1 < len(args) {
+				for _, m := range strings.Split(args[i+1], ",") {
+					if m = strings.TrimSpace(m); m != "" {
+						p.Multi = append(p.Multi, m)
+					}
+				}
+				i++
+			}
+		}
+		method = ipc.MethodSessionSetChannel
+		params = p
+	case "sim-tap":
+		method = ipc.MethodSessionSimHot
+		params = ipc.SimHotParams{Action: "tap"}
+	case "sim-hold":
+		holdMS := 600
+		if len(args) >= 2 {
+			if v, err := strconv.Atoi(args[1]); err == nil && v > 0 {
+				holdMS = v
+			}
+		}
+		method = ipc.MethodSessionSimHot
+		params = ipc.SimHotParams{Action: "hold", HoldMS: holdMS}
+	case "pick":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: vkctl pick <1-9|up|down|enter|esc>")
+			os.Exit(2)
+		}
+		method = ipc.MethodSessionPick
+		params = ipc.PickParams{Key: strings.ToLower(strings.TrimSpace(args[1]))}
+	case "test-wav":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: vkctl test-wav <sample.wav> [--channel ID] [--fast]")
+			os.Exit(2)
+		}
+		p := ipc.TestWAVParams{WAVPath: args[1]}
+		for i := 2; i < len(args); i++ {
+			switch args[i] {
+			case "--channel":
+				if i+1 < len(args) {
+					p.Channel = args[i+1]
+					i++
+				}
+			case "--fast":
+				p.Fast = true
+			}
+		}
+		method = ipc.MethodSessionTestWAV
+		params = p
 	case "commit-pending":
 		method = ipc.MethodSessionCommitPending
 	case "dismiss-pending":
 		method = ipc.MethodSessionDismissPending
 	case "reload", "reload-plugins":
 		method = ipc.MethodPluginReload
+	case "quit", "exit":
+		method = ipc.MethodDaemonQuit
 	case "deeplink":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "Usage: vkctl deeplink <voicekey://plugin/add?...>")

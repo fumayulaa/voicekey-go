@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -80,6 +81,8 @@ func newPlatformBackend() Backend {
 }
 
 func (b *linuxBackend) StartHotkeyListener(ctx context.Context, fn HookFunc) error {
+	linuxHookActive.Store(true)
+	go func() { <-ctx.Done(); linuxHookActive.Store(false) }()
 	if b.isWayland {
 		return b.startWaylandShortcuts(ctx, fn)
 	}
@@ -932,4 +935,11 @@ func AvailableHoldKeys() []HoldKey {
 		{ID: "rsuper", Code: x11KeyRMeta, Name: "Right Super"},
 		{ID: "lalt", Code: x11KeyLAlt, Name: "Left Alt"},
 	}
+}
+
+var linuxHookActive atomic.Bool
+
+// IsHotkeyHookActive reports whether a Linux X11/Wayland hotkey listener is active.
+func IsHotkeyHookActive() bool {
+	return linuxHookActive.Load()
 }

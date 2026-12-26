@@ -159,6 +159,7 @@ func (p *BaiduProvider) Manifest() vktypes.PluginManifest {
 			Codec:          vktypes.CodecOpus,
 			SampleRate:     16000,
 			FrameMS:        20,
+			LeadSilenceMS:  200,
 			OpusApp:        vktypes.OpusAppAudio,
 			Bitrate:        32000,
 			VBR:            false,
