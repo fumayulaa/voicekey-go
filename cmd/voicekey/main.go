@@ -486,6 +486,33 @@ func copyTextToClipboard(text string) error {
 	return cmd.Run()
 }
 
+func openFileInEditor(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.Command("open", path).Start()
+	case "windows":
+		return exec.Command("notepad", path).Start()
+	default:
+		return exec.Command("xdg-open", path).Start()
+	}
+}
+
+func formatTrayTranscriptLabel(idx int, e stats.RecentPlainEntry) string {
+	singleLine := strings.Join(strings.Fields(e.Text), " ")
+	runes := []rune(singleLine)
+	if len(runes) > 26 {
+		singleLine = string(runes[:26]) + "…"
+	}
+	shortTS := ""
+	if len(e.Timestamp) >= 16 {
+		shortTS = e.Timestamp[11:16] + " "
+	}
+	return fmt.Sprintf("%d. %s%s", idx+1, shortTS, singleLine)
+}
+
 func runDesktopApp(args []string) error {
 	trayOnlyFlag, replaceFlag := parseDesktopFlags(args)
 	dataDir := settings.DataDir()
@@ -749,6 +776,7 @@ func runDesktopApp(args []string) error {
 	if statsStore != nil {
 		defer statsStore.Close()
 	}
+	recentPlain := stats.OpenRecentPlain(dataDir, stats.DefaultRecentPlainLimit)
 	var hm *platform.HotkeyMachine
 	var stateMu sync.Mutex
 	var pickActive, hudActive, hudPending, compareActive bool
@@ -852,6 +880,12 @@ func runDesktopApp(args []string) error {
 						hudWin.Hide()
 					}
 				})
+				if snap.PendingConfirm && strings.TrimSpace(snap.Text) != "" {
+					recentPlain.Add(snap.Text, "pending")
+					if rebuildTrayFn != nil {
+						mygo.RunOnMain(rebuildTrayFn)
+					}
+				}
 				if settingsWin != nil && snap.Text != "" {
 					settingsWin.Update(func() {
 						settingsState.TryText.Set(snap.Text)
@@ -920,6 +954,12 @@ func runDesktopApp(args []string) error {
 				})
 			},
 			OnUtterance: func(out controller.UtteranceOutcome) {
+				if strings.TrimSpace(out.Text) != "" {
+					recentPlain.Add(out.Text, out.Status)
+					if rebuildTrayFn != nil {
+						mygo.RunOnMain(rebuildTrayFn)
+					}
+				}
 				if statsStore == nil {
 					return
 				}
@@ -2005,11 +2045,45 @@ func runDesktopApp(args []string) error {
 				OnCancelSession: func() {
 					ctl.CancelSession()
 				},
-				LastTranscript: ctl.LastTranscript(),
+				LastTranscript: func() string {
+					if t := strings.TrimSpace(ctl.LastTranscript()); t != "" {
+						return t
+					}
+					return recentPlain.Latest()
+				}(),
 				OnCopyLastTranscript: func() {
-					txt := ctl.LastTranscript()
+					txt := strings.TrimSpace(ctl.LastTranscript())
+					if txt == "" {
+						txt = recentPlain.Latest()
+					}
 					if txt != "" {
 						go func() { _ = copyTextToClipboard(txt) }()
+					}
+				},
+				RecentTranscripts: func() []vkui.TrayTranscriptItem {
+					entries := recentPlain.Entries()
+					out := make([]vkui.TrayTranscriptItem, 0, len(entries))
+					for i, e := range entries {
+						out = append(out, vkui.TrayTranscriptItem{
+							Label: formatTrayTranscriptLabel(i, e),
+							Text:  e.Text,
+						})
+					}
+					return out
+				}(),
+				OnCopyTranscript: func(txt string) {
+					if strings.TrimSpace(txt) != "" {
+						go func() { _ = copyTextToClipboard(txt) }()
+					}
+				},
+				OnOpenRecentFile: func() {
+					_ = recentPlain.EnsureFile()
+					go func() { _ = openFileInEditor(recentPlain.Path()) }()
+				},
+				OnClearRecent: func() {
+					_ = recentPlain.Clear()
+					if rebuildTrayFn != nil {
+						mygo.RunOnMain(rebuildTrayFn)
 					}
 				},
 				HookMissing: !backend.IsAccessibilityGranted(),

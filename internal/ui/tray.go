@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 
@@ -8,6 +9,12 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/audio"
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
+
+// TrayTranscriptItem represents one clickable recent transcript in the tray submenu.
+type TrayTranscriptItem struct {
+	Label string
+	Text  string
+}
 
 // TrayCallbacks handles system tray menu actions.
 type TrayCallbacks struct {
@@ -20,6 +27,10 @@ type TrayCallbacks struct {
 	OnCancelSession      func()
 	LastTranscript       string
 	OnCopyLastTranscript func()
+	RecentTranscripts    []TrayTranscriptItem
+	OnCopyTranscript     func(text string)
+	OnOpenRecentFile     func()
+	OnClearRecent        func()
 	HookMissing          bool
 	OnOpenOnboarding     func()
 	OnTogglePause        func(paused bool)
@@ -153,6 +164,51 @@ func BuildTrayMenu(
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				cb.OnCopyLastTranscript()
 			},
+		})
+	}
+	if cb.OnCopyTranscript != nil || cb.OnOpenRecentFile != nil {
+		var recentSub []*mygo.MenuItem
+		if len(cb.RecentTranscripts) == 0 {
+			recentSub = append(recentSub, &mygo.MenuItem{
+				Label:    "暂无识别记录",
+				Disabled: true,
+			})
+		} else {
+			for _, rec := range cb.RecentTranscripts {
+				item := rec
+				recentSub = append(recentSub, &mygo.MenuItem{
+					Label: item.Label,
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						if cb.OnCopyTranscript != nil {
+							cb.OnCopyTranscript(item.Text)
+						}
+					},
+				})
+			}
+		}
+		if cb.OnOpenRecentFile != nil || cb.OnClearRecent != nil {
+			recentSub = append(recentSub, &mygo.MenuItem{Type: mygo.MenuItemSeparator})
+		}
+		if cb.OnOpenRecentFile != nil {
+			recentSub = append(recentSub, &mygo.MenuItem{
+				Label: "打开明文记录文件 (recent_transcripts.txt)",
+				Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+					cb.OnOpenRecentFile()
+				},
+			})
+		}
+		if cb.OnClearRecent != nil {
+			recentSub = append(recentSub, &mygo.MenuItem{
+				Label:    "清空最近 10 条记录",
+				Disabled: len(cb.RecentTranscripts) == 0,
+				Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+					cb.OnClearRecent()
+				},
+			})
+		}
+		items = append(items, &mygo.MenuItem{
+			Label:   fmt.Sprintf("最近识别记录（%d/10）", len(cb.RecentTranscripts)),
+			Submenu: recentSub,
 		})
 	}
 	items = append(items,

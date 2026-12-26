@@ -2566,6 +2566,9 @@ func (c *Controller) CancelSession() {
 	cancelDurMS := c.sessionDurationMSLocked()
 	cancelApp := frontAppLabel(c.frontApp)
 	cancelText := c.liveText
+	if strings.TrimSpace(cancelText) == "" && strings.TrimSpace(c.pendingText) != "" {
+		cancelText = c.pendingText
+	}
 	c.gen++
 	c.segGen++
 	c.jevToken++
