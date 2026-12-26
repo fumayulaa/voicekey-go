@@ -196,13 +196,23 @@ func TestDesktopRuntimeFixes_HudContinuity_TapRelease_MicError_And_PickLifecycle
 	}
 }
 
+
+type failingPasteBackend struct {
+	stubBackend
+}
+
+func (f *failingPasteBackend) PasteText(context.Context, string) error {
+	return errors.New("paste blocked by UIPI")
+}
+func (f *failingPasteBackend) TypeText(string) error {
+	return errors.New("type blocked by UIPI")
+}
+
 func TestModePickPasteFailureStillExitsPickMode(t *testing.T) {
 	cap := audio.NewFakeCapture()
-	bk := newMockDesktopBackend()
-	bk.failPaste = true
-	bk.failType = true
-	p1 := newMockStreamProv("doubao", "豆包", "测试粘贴失败兜底")
-	p2 := newMockStreamProv("qwen", "千问", "测试粘贴失败兜底二")
+	bk := &failingPasteBackend{}
+	p1 := &stubProvider{id: "doubao", name: "豆包", text: "测试粘贴失败兜底", spec: vktypes.DefaultSpeechSpec()}
+	p2 := &stubProvider{id: "qwen", name: "千问", text: "测试粘贴失败兜底二", spec: vktypes.DefaultSpeechSpec()}
 
 	var lastPick PickSnapshot
 	ctl := NewController(Config{
@@ -210,22 +220,24 @@ func TestModePickPasteFailureStillExitsPickMode(t *testing.T) {
 		Capture:   cap,
 		Providers: []vktypes.Provider{p1, p2},
 		Settings: Settings{
-			ActiveChannel: "all",
-			MultiChannels: []string{"doubao", "qwen"},
+			ActiveProviderID: "all",
+			MultiProviderIDs: []string{"doubao", "qwen"},
+			PickMode:         true,
 		},
 		Callbacks: Callbacks{
 			OnPick: func(s PickSnapshot) { lastPick = s },
 		},
 	})
+	ctl.SetClock(time.Now, func(time.Duration) {})
 	defer ctl.Shutdown()
 
 	ctx := context.Background()
-	if err := ctl.StartRecording(ctx, false); err != nil {
+	if err := ctl.StartSession(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	_ = ctl.StopRecording(ctx)
-	p1.emitFinal("测试粘贴失败兜底")
-	p2.emitFinal("测试粘贴失败兜底二")
+	if err := ctl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	err := ctl.ChooseCandidate(ctx, 0)
 	if err == nil {
