@@ -778,18 +778,10 @@ func runDesktopApp(args []string) error {
 	}
 	recentPlain := stats.OpenRecentPlain(dataDir, stats.DefaultRecentPlainLimit)
 	var hm *platform.HotkeyMachine
-	var stateMu sync.Mutex
-	var pickActive, hudActive, hudPending, compareActive bool
-	var hudShownOnce, pickShownOnce bool
+	overlayCoord := vkui.NewOverlayCoordinator(cfg.AlwaysShowFloat)
 	var floatShownOnce atomic.Bool
-	var lastPickRowCount int
-	var lastPickCaret platform.CaretRect
-	var lastPickHasCaret bool
 	syncHotkeyPicking := func() {
-		stateMu.Lock()
-		picking := pickActive || hudPending
-		sessionActive := pickActive || hudActive || hudPending || compareActive
-		stateMu.Unlock()
+		picking, sessionActive := overlayCoord.HotkeyState()
 		if hm != nil {
 			hm.SetPicking(picking)
 			hm.SetSessionActive(sessionActive)
@@ -815,10 +807,11 @@ func runDesktopApp(args []string) error {
 	var syncFloatPillFn func()
 
 	ctl := controller.NewController(controller.Config{
-		Backend:        backend,
-		Capture:        capture,
-		NewOpusEncoder: newSlotOpusEncoder,
-		Providers:      provs,
+		Backend:         backend,
+		Capture:         capture,
+		NewOpusEncoder:  newSlotOpusEncoder,
+		Providers:       provs,
+		AsyncProviderIO: true,
 		JevPick: func(ctx context.Context, rows []controller.CandidateRow) (int, error) {
 			cfgMu.Lock()
 			jcfg := cfg.Jev
@@ -839,29 +832,28 @@ func runDesktopApp(args []string) error {
 		Settings: buildControllerSettings(cfg),
 		Callbacks: controller.Callbacks{
 			OnHud: func(snap controller.HudSnapshot) {
-				showHud := snap.Mode == controller.ModeSingle || snap.PendingConfirm || snap.Err != ""
-				stateMu.Lock()
-				wasActive := hudActive
-				wasPending := hudPending
-				hudPending = snap.PendingConfirm
-				hudActive = snap.Mode == controller.ModeSingle
-				stateMu.Unlock()
-				syncHotkeyPicking()
-				if (wasActive != showHud || wasPending != snap.PendingConfirm) && syncFloatPillFn != nil {
-					syncFloatPillFn()
-				}
-				if wasActive != showHud && rebuildTrayFn != nil {
-					mygo.RunOnMain(rebuildTrayFn)
-				}
-				if hudWin == nil {
+				plan := overlayCoord.OnHud(snap)
+				if !plan.Accepted {
 					return
 				}
-				interactive := snap.PendingConfirm || snap.Recording || snap.Processing
-				hudWin.Update(func() {
-					hudState.Apply(snap)
-					hudWin.SetIgnoreMouseEvents(!interactive)
-					if showHud {
-						if !hudShownOnce || !hudWin.IsVisible() {
+				syncHotkeyPicking()
+				if (plan.VisChanged || plan.PendingChanged) && syncFloatPillFn != nil {
+					syncFloatPillFn()
+				}
+				if (plan.VisChanged || plan.ActiveChanged) && rebuildTrayFn != nil {
+					mygo.RunOnMain(rebuildTrayFn)
+				}
+				if hudWin != nil {
+					hudWin.Update(func() {
+						act, ok := overlayCoord.ResolveHudWindow(plan.Seq, hudWin.IsVisible())
+						if !ok {
+							return
+						}
+						hudState.Apply(act.Snap)
+						if act.UpdateIgnoreMouse {
+							hudWin.SetIgnoreMouseEvents(act.IgnoreMouse)
+						}
+						if act.Show {
 							var anchor *mygo.Rectangle
 							cfgMu.Lock()
 							useFloatAnchor := cfg.AlwaysShowFloat
@@ -873,13 +865,12 @@ func runDesktopApp(args []string) error {
 								}
 							}
 							vkui.PositionHudWindowNear(hudWin, anchor)
-							hudShownOnce = true
+							hudWin.ShowInactive()
+						} else if act.Hide {
+							hudWin.Hide()
 						}
-						hudWin.ShowInactive()
-					} else {
-						hudWin.Hide()
-					}
-				})
+					})
+				}
 				if snap.PendingConfirm && strings.TrimSpace(snap.Text) != "" {
 					recentPlain.Add(snap.Text, "pending")
 					if rebuildTrayFn != nil {
@@ -893,40 +884,38 @@ func runDesktopApp(args []string) error {
 				}
 			},
 			OnPick: func(snap controller.PickSnapshot) {
-				showPick := snap.Mode == controller.ModePick && len(snap.Rows) > 0
-				stateMu.Lock()
-				wasActive := pickActive
-				pickActive = showPick
-				stateMu.Unlock()
+				plan := overlayCoord.OnPick(snap)
+				if !plan.Accepted {
+					return
+				}
 				syncHotkeyPicking()
-				if syncFloatPillFn != nil {
+				if plan.VisChanged && syncFloatPillFn != nil {
 					syncFloatPillFn()
 				}
 				if pickWin == nil {
 					return
 				}
-				var caret platform.CaretRect
-				var hasCaret bool
-				if showPick && !wasActive {
-					caret, hasCaret = backend.Caret()
+				if plan.NeedCaret {
+					caret, hasCaret := backend.Caret()
+					overlayCoord.SetPickCaret(plan.VisEpoch, caret, hasCaret)
 				}
 				pickWin.Update(func() {
-					pickState.Apply(snap)
-					if showPick {
-						rowCount := len(snap.Rows)
-						if !wasActive || !pickShownOnce || !pickWin.IsVisible() {
-							lastPickCaret = caret
-							lastPickHasCaret = hasCaret
-							vkui.PositionPickWindow(pickWin, lastPickCaret, lastPickHasCaret, rowCount)
-							pickShownOnce = true
-							lastPickRowCount = rowCount
-							pickWin.ShowInactive()
-						} else if rowCount != lastPickRowCount {
-							vkui.PositionPickWindow(pickWin, lastPickCaret, lastPickHasCaret, rowCount)
-							lastPickRowCount = rowCount
+					act, ok := overlayCoord.ResolvePickWindow(plan.Seq, pickWin.IsVisible())
+					if !ok {
+						return
+					}
+					pickState.Apply(act.Snap)
+					if act.Show {
+						caret, hasCaret := act.Caret, act.HasCaret
+						if !act.CaretReady {
+							caret, hasCaret = backend.Caret()
+							overlayCoord.SetPickCaret(act.VisEpoch, caret, hasCaret)
 						}
-					} else {
-						lastPickRowCount = 0
+						vkui.PositionPickWindow(pickWin, caret, hasCaret, act.RowCount)
+						pickWin.ShowInactive()
+					} else if act.RowCountChanged {
+						vkui.PositionPickWindow(pickWin, act.Caret, act.HasCaret, act.RowCount)
+					} else if act.Hide {
 						pickWin.Hide()
 					}
 				})
@@ -939,9 +928,7 @@ func runDesktopApp(args []string) error {
 						break
 					}
 				}
-				stateMu.Lock()
-				compareActive = len(rows) > 0 && !allDone
-				stateMu.Unlock()
+				overlayCoord.SetCompareActive(len(rows) > 0 && !allDone)
 				syncHotkeyPicking()
 				if settingsWin == nil {
 					return
@@ -1564,9 +1551,7 @@ func runDesktopApp(args []string) error {
 			th := cfg.Theme
 			infosSnap := append([]vktypes.ChannelInfo(nil), chanInfos...)
 			cfgMu.Unlock()
-			stateMu.Lock()
-			busy := hudActive || pickActive
-			stateMu.Unlock()
+			seq := overlayCoord.RequestFloatSync(show)
 			p := pausedAtomic.Load()
 			rec := ctl.IsRecording()
 			proc := ctl.IsStopping()
@@ -1583,18 +1568,22 @@ func runDesktopApp(args []string) error {
 				chLabel = "智能容灾"
 			}
 			floatWin.Update(func() {
+				act, ok := overlayCoord.ResolveFloatWindow(seq, floatWin.IsVisible())
+				if !ok {
+					return
+				}
 				floatState.ChannelLabel.Set(chLabel)
 				floatState.Paused.Set(p)
 				floatState.Recording.Set(rec)
 				floatState.Processing.Set(proc)
 				floatState.Theme.Set(th)
-				if show && !busy {
+				if act.Show {
 					if floatShownOnce.CompareAndSwap(false, true) {
 						markFloatProgrammaticMove()
 						vkui.PositionFloatPillWindowAt(floatWin, fx, fy)
 					}
 					floatWin.ShowInactive()
-				} else {
+				} else if act.Hide {
 					floatWin.Hide()
 				}
 			})
@@ -2037,8 +2026,10 @@ func runDesktopApp(args []string) error {
 						floatWin.Update(func() {
 							vkui.PositionFloatPillWindow(floatWin)
 							floatShownOnce.Store(true)
-							floatWin.ShowInactive()
 						})
+						if syncFloatPillFn != nil {
+							syncFloatPillFn()
+						}
 					}
 				},
 				CanCancel: ctl.IsRecording() || ctl.Mode() != controller.ModeIdle,
@@ -2211,7 +2202,7 @@ func runDesktopApp(args []string) error {
 						stopMeter()
 					}
 					// Strict FIFO ordering prevents HotRelease/HotEscape from overtaking
-					// HotLongPress/HotTap (StartSession runs provider handshakes asynchronously).
+					// HotLongPress/HotTap while AsyncProviderIO keeps dial & Finish non-blocking.
 					_ = ctl.HandleHotEvent(appCtx, ev)
 				}
 			}

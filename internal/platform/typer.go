@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -103,14 +104,24 @@ func SplitUTF16Chunks(s string, maxUnits int) [][]uint16 {
 // the previously emitted text while guarding against cross-window, intra-window
 // control-switch, or manual cursor-movement backspace deletion.
 type Typer struct {
+	mu            sync.Mutex
 	backend       Backend
 	targetApp     FrontApp
 	expectedCaret int
 	typed         string
 	pending       string
-	degraded      bool
+	degraded      atomic.Bool
 	done          bool
+	aborted       atomic.Bool
 	userNavigated atomic.Bool
+}
+
+// Abort immediately prevents any further OS input injection without blocking on
+// an in-flight Update (safe to invoke while holding a higher-level state lock).
+func (t *Typer) Abort() {
+	if t != nil {
+		t.aborted.Store(true)
+	}
 }
 
 // MarkUserNavigated records that a physical navigation/edit key (Tab, Arrows, Home/End,
@@ -159,10 +170,15 @@ func (t *Typer) canBackspaceTarget() bool {
 // Update diffs text against what has already been typed and sends backspaces + new suffix.
 // If focus/caret moved, Typer halts destructive edits and stores Pending() for explicit confirmation.
 func (t *Typer) Update(text string) error {
-	if t.done || t.backend == nil {
+	if t == nil || t.aborted.Load() {
 		return nil
 	}
-	if t.degraded {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done || t.aborted.Load() || t.backend == nil {
+		return nil
+	}
+	if t.degraded.Load() {
 		t.pending = text
 		return ErrTargetFocusChanged
 	}
@@ -172,9 +188,12 @@ func (t *Typer) Update(text string) error {
 	}
 	if bs > 0 {
 		if !t.canBackspaceTarget() {
-			t.degraded = true
+			t.degraded.Store(true)
 			t.pending = text
 			return ErrTargetFocusChanged
+		}
+		if t.aborted.Load() {
+			return nil
 		}
 		if ar, ok := t.backend.(AtomicReplacer); ok {
 			if err := ar.ReplaceText(bs, suffix); err != nil {
@@ -195,11 +214,14 @@ func (t *Typer) Update(text string) error {
 		}
 		t.typed = prefix
 	} else if !t.canAppendToTarget() {
-		t.degraded = true
+		t.degraded.Store(true)
 		t.pending = text
 		return ErrTargetFocusChanged
 	}
 	if suffix != "" {
+		if t.aborted.Load() {
+			return nil
+		}
 		if err := t.backend.TypeText(suffix); err != nil {
 			return err
 		}
@@ -211,21 +233,40 @@ func (t *Typer) Update(text string) error {
 
 // Finish locks the typer so no further updates are injected.
 func (t *Typer) Finish() {
+	if t == nil {
+		return
+	}
+	t.aborted.Store(true)
+	t.mu.Lock()
 	t.done = true
+	t.mu.Unlock()
 }
 
 // Degraded reports whether streaming diff was halted due to a target window, control,
 // or caret change.
 func (t *Typer) Degraded() bool {
-	return t.degraded
+	if t == nil {
+		return false
+	}
+	return t.degraded.Load()
 }
 
 // Pending returns the latest uninjected full transcript when Degraded() is true.
 func (t *Typer) Pending() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.pending
 }
 
 // Typed returns the text currently believed to be injected in the original target location.
 func (t *Typer) Typed() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.typed
 }
