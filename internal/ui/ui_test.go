@@ -192,3 +192,32 @@ func TestSettingsViewMinWindowSizeAllTabs(t *testing.T) {
 		t.Fatalf("SettingsView min-size had untracked signal reads: %v", got)
 	}
 }
+
+func TestSettingsThemeSystemLightDarkAndTrayTooltip(t *testing.T) {
+	if got := TrayToolTip(false); got != "VoiceKey" {
+		t.Fatalf("expected VoiceKey, got %q", got)
+	}
+	if got := TrayToolTip(true); got != "VoiceKey · 已暂停" {
+		t.Fatalf("expected paused tooltip, got %q", got)
+	}
+
+	st := NewSettingsState()
+	st.Theme.Set("system")
+	tr := mygoui.NewTester(SettingsView(st), SettingsWidth, SettingsHeight)
+	defer tr.Close()
+	tr.Frame()
+
+	for _, theme := range []string{"system", "light", "dark"} {
+		st.Theme.Set(theme)
+		tr.Frame()
+		for _, tab := range []string{"识别", "通道对比", "Jev 择优", "账号", "快捷键", "音频", "输出", "插件与路由", "通用", "向导"} {
+			if err := tr.Click(tab); err != nil {
+				t.Fatalf("theme=%s click tab %q failed: %v", theme, tab, err)
+			}
+			tr.Frame()
+		}
+	}
+	if got := tr.Untracked(); len(got) > 0 {
+		t.Fatalf("SettingsView theme cycle had untracked signal reads: %v", got)
+	}
+}

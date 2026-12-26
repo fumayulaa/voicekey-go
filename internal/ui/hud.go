@@ -297,7 +297,7 @@ func HudView(state *HudState) func() {
 														return controller.FocusChangedWarning
 													}
 													if state.Err.Get() != "" {
-														return "识别提示"
+														return "识别提示 · 请重试"
 													}
 													if state.Recording.Get() {
 														if state.StreamTyping.Get() {
@@ -389,7 +389,7 @@ func HudView(state *HudState) func() {
 											txt = "等待确认提交"
 										}
 										ui.Text(FormatStreamingPreview(txt, false, false, 46)).
-											Style(s.Of(s.FontSize(12.5), s.LineHeight(1.35), s.MaxLines(2), s.TextColor(hudTextMain)))
+											Style(s.Of(s.FontSize(13), s.LineHeight(1.35), s.MaxLines(2), s.TextColor(hudTextMain)))
 										return
 									}
 									var line string

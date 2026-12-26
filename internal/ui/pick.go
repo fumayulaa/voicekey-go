@@ -439,7 +439,7 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 							maxRunes := pickMaxRunesForRows(len(rows))
 							ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
 								if len(rows) == 0 {
-									ui.Text("暂无候选结果").Style(s.Of(s.FontSize(12), s.TextColor(hudTextMute)))
+									ui.Text("暂无候选结果 · 按 Esc 关闭或再按快捷键续说").Style(s.Of(s.FontSize(12), s.TextColor(hudTextMute)))
 									return
 								}
 								for i, r := range rows {
@@ -489,13 +489,13 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 																	})
 															}
 														})
-														ui.Text(statusLabel).Style(s.Of(s.NoShrink(true), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(statusColor), s.SingleLine(true)))
+														ui.Text(statusLabel).Style(s.Of(s.NoShrink(true), s.FontSize(11), s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.TextColor(statusColor), s.SingleLine(true)))
 													})
 												body := rowData.Text
 												bodyColor := hudTextMain
 												isLive := rowData.State == controller.RowListen || rowData.State == controller.RowWait
 												if rowData.Err != "" {
-													body = rowData.Err
+													body = "识别失败：" + rowData.Err
 													bodyColor = hudErrColor
 												} else if body == "" {
 													if rowData.State == controller.RowListen {

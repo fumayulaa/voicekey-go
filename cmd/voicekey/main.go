@@ -710,6 +710,8 @@ func runDesktopApp(args []string) error {
 	var pickActive, hudPending bool
 	var hudShownOnce, pickShownOnce bool
 	var lastPickRowCount int
+	var lastPickCaret platform.CaretRect
+	var lastPickHasCaret bool
 	syncHotkeyPicking := func() {
 		stateMu.Lock()
 		picking := pickActive || hudPending
@@ -794,13 +796,14 @@ func runDesktopApp(args []string) error {
 					if showPick {
 						rowCount := len(snap.Rows)
 						if !wasActive || !pickShownOnce || !pickWin.IsVisible() {
-							vkui.PositionPickWindow(pickWin, caret, hasCaret, rowCount)
+							lastPickCaret = caret
+							lastPickHasCaret = hasCaret
+							vkui.PositionPickWindow(pickWin, lastPickCaret, lastPickHasCaret, rowCount)
 							pickShownOnce = true
 							lastPickRowCount = rowCount
 							pickWin.ShowInactive()
 						} else if rowCount != lastPickRowCount {
-							b := pickWin.Bounds()
-							vkui.ResizePickWindow(pickWin, b.X, b.Y, rowCount)
+							vkui.PositionPickWindow(pickWin, lastPickCaret, lastPickHasCaret, rowCount)
 							lastPickRowCount = rowCount
 						}
 					} else {

@@ -89,10 +89,6 @@ func BuildTrayMenu(
 		})
 	}
 
-	pauseLabel := "暂停监听"
-	if paused {
-		pauseLabel = "恢复监听"
-	}
 	items = append(items,
 		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
 		&mygo.MenuItem{
@@ -100,7 +96,7 @@ func BuildTrayMenu(
 			Submenu: micSub,
 		},
 		&mygo.MenuItem{
-			Label:   pauseLabel,
+			Label:   "暂停监听",
 			Type:    mygo.MenuItemCheckbox,
 			Checked: paused,
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
@@ -153,7 +149,15 @@ func NewAppTray(
 		ID:             "do.j3.voicekey.tray",
 		Icon:           iconPNG,
 		IconIsTemplate: true,
-		ToolTip:        "VoiceKey",
+		ToolTip:        TrayToolTip(paused),
 		Menu:           BuildTrayMenu(statusLine, channels, activeID, mics, activeMicID, paused, cb),
 	})
+}
+
+// TrayToolTip returns a status-aware system tray tooltip string.
+func TrayToolTip(paused bool) string {
+	if paused {
+		return "VoiceKey · 已暂停"
+	}
+	return "VoiceKey"
 }
