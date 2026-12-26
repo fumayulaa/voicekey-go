@@ -2098,6 +2098,10 @@ func (c *Controller) onRowUpdated(gen uint64) {
 					c.mu.Lock()
 					if c.gen == gen {
 						c.pendingText = singleText
+						c.pendingProvider = singleProvider
+						c.pendingApp = targetApp
+						c.pendingDurMS = sessDurMS
+						c.pendingLatMS = singleLatMS
 					}
 					c.mu.Unlock()
 					c.finishToIdleKeepHud(gen)

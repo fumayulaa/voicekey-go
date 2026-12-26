@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -147,4 +148,37 @@ func TestStoreRecordRetentionPrivacyAndSummary(t *testing.T) {
 	if got := st2.Summary("all").Utterances; got != 0 {
 		t.Fatalf("expected 0 utterances after Clear(true), got %d", got)
 	}
+}
+
+func TestStoreConcurrentRecordClearAndCloseNoPanic(t *testing.T) {
+	st, err := Open(t.TempDir(), true, 16)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				st.Record(UtteranceRecord{
+					Mode:       "single",
+					Status:     StatusCommitted,
+					DurationMS: 500,
+					Provider:   "doubao",
+					Text:       "并发测试",
+				})
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = st.Clear(false)
+	}()
+	time.Sleep(2 * time.Millisecond)
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	wg.Wait()
 }

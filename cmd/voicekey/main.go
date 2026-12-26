@@ -779,7 +779,7 @@ func runDesktopApp(args []string) error {
 				showHud := snap.Mode == controller.ModeSingle || snap.PendingConfirm || snap.Err != ""
 				stateMu.Lock()
 				hudPending = snap.PendingConfirm
-				hudActive = showHud
+				hudActive = snap.Mode == controller.ModeSingle
 				stateMu.Unlock()
 				syncHotkeyPicking()
 				if syncFloatPillFn != nil {
@@ -1168,8 +1168,9 @@ func runDesktopApp(args []string) error {
 			"silence_stop":     curCfg.SilenceStop,
 			"hold_key":         curCfg.HoldDisplayName(),
 			"tap_key":          curCfg.TapDisplayName(),
-			"hook_installed":   platform.IsHotkeyHookActive(),
-			"configured_mic":   curCfg.Mic,
+			"hook_installed":      platform.IsHotkeyHookActive(),
+			"elevated":            platform.IsProcessElevated(),
+			"configured_mic":      curCfg.Mic,
 			"microphone_count": len(mics),
 			"rows":             ctl.Rows(),
 			"selected":         ctl.SelectedIndex(),
@@ -1230,8 +1231,17 @@ func runDesktopApp(args []string) error {
 			cfgMu.Unlock()
 			capture.SetDeviceID(latestCfg.Mic)
 			ctl.UpdateSettings(buildControllerSettings(latestCfg))
+			if statsStore != nil {
+				statsStore.SetOptions(latestCfg.HistoryEnabled, latestCfg.HistoryLimit)
+			}
 			if hm != nil {
 				hm.SetConfig(buildHotkeyConfigFromSettings(latestCfg))
+			}
+			if settingsWin != nil {
+				settingsWin.Update(func() {
+					settingsState.FocusChangeAction.Set(latestCfg.FocusChangeAction)
+					settingsState.HistoryEnabled.Set(latestCfg.HistoryEnabled)
+				})
 			}
 		}
 		cfgMu.Lock()

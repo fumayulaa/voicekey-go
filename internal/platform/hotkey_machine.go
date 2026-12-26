@@ -415,13 +415,13 @@ func (m *HotkeyMachine) Handle(e KeyEvent) bool {
 	}
 
 	if e.Kind == KeyDown && m.picking.Load() {
-		if sp := LookupSpecial(e.Code); sp != SpecialNone {
+		if sp := LookupSpecial(e.Code); sp != SpecialNone && sp != SpecialEscape {
 			m.send(HotEvent{Kind: HotPick, Pick: sp})
 			return true
 		}
 	}
 
-	if m.paused.Load() {
+	if m.paused.Load() && !(m.picking.Load() && LookupSpecial(e.Code) == SpecialEscape) {
 		return false
 	}
 
@@ -514,7 +514,7 @@ func (m *HotkeyMachine) handleLocked(
 	// swallows Esc (both KeyDown and paired KeyUp), and prevents a still-held key from
 	// restarting or emitting a stale HotRelease when later released.
 	if e.Kind == KeyDown && LookupSpecial(e.Code) == SpecialEscape {
-		escActive := m.hasDown || m.active || m.portalHold || m.chordOn || m.chordActive || m.sessionActive.Load()
+		escActive := m.hasDown || m.active || m.portalHold || m.chordOn || m.chordActive || m.sessionActive.Load() || m.picking.Load()
 		if escActive {
 			m.swallowed = e.Code
 			m.hasSwallowed = true

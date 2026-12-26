@@ -1183,3 +1183,6 @@ func AvailableHoldKeys() []HoldKey {
 func IsHotkeyHookActive() bool {
 	return darwinActiveTap.Load() != 0
 }
+
+// IsProcessElevated reports false on macOS (Windows UIPI concept does not apply).
+func IsProcessElevated() bool { return false }
