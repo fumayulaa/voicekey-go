@@ -16,7 +16,8 @@ Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" 
 Get-Process -Name "voicekey" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
-$userId = "$env:USERDOMAIN\$env:USERNAME"
+$userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+if (-not $userId) { $userId = "$env:COMPUTERNAME\$env:USERNAME" }
 $action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory (Split-Path $ExePath)
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
 $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
