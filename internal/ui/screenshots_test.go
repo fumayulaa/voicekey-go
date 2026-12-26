@@ -116,19 +116,24 @@ func TestStreamingDisplayAndGenerateUIScreenshots(t *testing.T) {
 	})
 	img2 := compositeRoundedOnBackdrop(renderViewRGBA(t, HudView(hudPending), HudWidth, HudHeight, 2.0), color.RGBA{R: 11, G: 13, B: 20, A: 255}, 28, float64(HudCornerRadius*2))
 
-	// 3. Multi-Channel Streaming Candidate Picker (PickView — 并发流式部分结果 + Jev 择优)
+	// 3. Multi-Channel Streaming Candidate Picker (PickView — 实时声波 + 多行不截断并发流式 + 多段续说)
 	pickSt := NewPickState()
 	pickSt.Apply(controller.PickSnapshot{
-		Recording: true,
-		Selected:  0,
-		Jev:       controller.JevBusy,
+		Recording:    true,
+		AutoStop:     true,
+		Level:        0.74,
+		HoldKeyLabel: "右 Alt",
+		TapKeyLabel:  "右 Ctrl",
+		Selected:     0,
+		Jev:          controller.JevBusy,
 		Rows: []controller.CandidateRow{
-			{ProviderID: "doubao", Name: "豆包 Doubao (Opus VOIP)", Text: "纯 Go 零 CGO 桌面语音输入支持边说边流式上屏。", State: controller.RowFinal, LatencyMS: 78},
-			{ProviderID: "iflytek", Name: "讯飞 Iflytek (wpgs 动态修正)", Text: "纯 Go 零 CGO 桌面语音输入支持边说边流式", State: controller.RowListen, LatencyMS: 64},
-			{ProviderID: "wetype", Name: "微信输入法 WeType (ECDH)", Text: "纯 Go 零 CGO 桌面语音输入，支持边说边流式上屏。", State: controller.RowFinal, LatencyMS: 96},
-			{ProviderID: "baidu", Name: "百度 Baidu (Opus 80B CBR)", Text: "纯 Go 零 CGO 桌面语音输入支持边说边...", State: controller.RowWait, LatencyMS: 112},
+			{ProviderID: "qwen", Name: "千问 Qwen (TLS 预热直连)", Text: "纯 Go 零 CGO 桌面语音输入支持多通道独立流式并发上屏，再按右 Ctrl 可直接续说下一句而不关闭面板。", State: controller.RowFinal, LatencyMS: 68},
+			{ProviderID: "doubao", Name: "豆包 Doubao (Opus VOIP)", Text: "纯 Go 零 CGO 桌面语音输入支持多通道独立流式并发上屏，再按右 Ctrl 可直接续说下一", State: controller.RowListen, LatencyMS: 82},
+			{ProviderID: "iflytek", Name: "讯飞 Iflytek (wpgs 动态修正)", Text: "纯 Go 零 CGO 桌面语音输入，支持多通道独立流式并发上屏，再按右 Ctrl 续说", State: controller.RowListen, LatencyMS: 61},
+			{ProviderID: "wetype", Name: "微信输入法 WeType (ECDH)", Text: "纯 Go 零 CGO 桌面语音输入支持多通道独立流式并发上屏...", State: controller.RowWait, LatencyMS: 104},
 		},
 	})
+	pickSt.Phase.Set(1.05)
 	pickH := ComputePickHeight(4)
 	img3 := compositeRoundedOnBackdrop(renderViewRGBA(t, PickView(pickSt, nil, nil), PickWidth, pickH, 2.0), color.RGBA{R: 11, G: 13, B: 20, A: 255}, 28, float64(PickCornerRadius*2))
 

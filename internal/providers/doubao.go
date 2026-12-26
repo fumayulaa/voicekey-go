@@ -245,7 +245,7 @@ func NewDoubaoProvider(dataDir string) *DoubaoProvider {
 		DataDir:      dataDir,
 		WSURL:        doubaoWSURL,
 		DeviceRegURL: doubaoDeviceRegURL,
-		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+		HTTPClient:   sharedWSHTTPClient,
 	}
 }
 

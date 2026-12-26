@@ -58,7 +58,7 @@ func NewSogouProvider(dataDir string) *SogouProvider {
 	return &SogouProvider{
 		DataDir:    dataDir,
 		Endpoint:   sogouURL,
-		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+		HTTPClient: sharedWSHTTPClient,
 	}
 }
 
@@ -91,7 +91,13 @@ func (p *SogouProvider) Init(cfg map[string]any, _ string) error {
 	return nil
 }
 
-func (p *SogouProvider) Prewarm(_ context.Context) error          { return nil }
+func (p *SogouProvider) Prewarm(ctx context.Context) error {
+	ep := p.Endpoint
+	if ep == "" {
+		ep = sogouURL
+	}
+	return warmOrigin(ctx, ep)
+}
 func (p *SogouProvider) VerifyAuth(_ context.Context, _ string) error { return nil }
 func (p *SogouProvider) Close() error                             { return nil }
 
@@ -139,25 +145,31 @@ func (p *SogouProvider) post(ctx context.Context, imei string, startMS int64, se
 	return word, v.Status, v.Message, nil
 }
 
-func (p *SogouProvider) StartSession(_ context.Context, sessionID string, onEvent func(vktypes.TranscriptEvent)) (vktypes.Session, error) {
+func (p *SogouProvider) StartSession(ctx context.Context, sessionID string, onEvent func(vktypes.TranscriptEvent)) (vktypes.Session, error) {
+	sessCtx, sessCancel := context.WithCancel(ctx)
 	return &sogouSession{
-		p:         p,
-		sessionID: sessionID,
-		onEvent:   onEvent,
-		imei:      loadSogouIMEI(p.DataDir),
-		startMS:   nowMS(),
-		start:     time.Now(),
+		p:          p,
+		sessionID:  sessionID,
+		onEvent:    onEvent,
+		imei:       loadSogouIMEI(p.DataDir),
+		startMS:    nowMS(),
+		start:      time.Now(),
+		sessCtx:    sessCtx,
+		sessCancel: sessCancel,
 	}, nil
 }
 
 type sogouSession struct {
-	p         *SogouProvider
-	sessionID string
-	onEvent   func(vktypes.TranscriptEvent)
-	imei      string
-	startMS   int64
-	start     time.Time
+	p          *SogouProvider
+	sessionID  string
+	onEvent    func(vktypes.TranscriptEvent)
+	imei       string
+	startMS    int64
+	start      time.Time
+	sessCtx    context.Context
+	sessCancel context.CancelFunc
 
+	ioMu   sync.Mutex
 	mu     sync.Mutex
 	batch  []byte
 	count  int
@@ -168,48 +180,94 @@ type sogouSession struct {
 
 func (s *sogouSession) PushFrame(ctx context.Context, frame vktypes.EncodedFrame) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.batch = append(s.batch, sogouWrap(frame.RawBytes)...)
 	s.count++
-	if s.count >= sogouPackSize {
-		word, status, msg, err := s.p.post(ctx, s.imei, s.startMS, s.seq, s.batch)
-		if err != nil {
+	if s.count < sogouPackSize {
+		s.mu.Unlock()
+		return nil
+	}
+	blob := make([]byte, len(s.batch))
+	copy(blob, s.batch)
+	s.batch = s.batch[:0]
+	s.count = 0
+	seq := s.seq
+	s.seq++
+	s.mu.Unlock()
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	reqCtx := ctx
+	if s.sessCtx != nil {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(s.sessCtx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
+	word, status, msg, err := s.p.post(reqCtx, s.imei, s.startMS, seq, blob)
+	if err != nil {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if !closed {
 			emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventError, "", err.Error(), 0, true, s.start)
-			return err
 		}
-		if word != "" && word != s.text {
-			s.text = word
-			emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventPartial, word, "", 0, false, s.start)
+		return err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	changed := word != "" && word != s.text
+	if changed {
+		s.text = word
+	}
+	curText := s.text
+	s.mu.Unlock()
+
+	if changed {
+		emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventPartial, word, "", 0, false, s.start)
+	}
+	if status < 0 && curText == "" {
+		if msg == "" {
+			msg = "识别失败"
 		}
-		if status < 0 && s.text == "" {
-			if msg == "" {
-				msg = "识别失败"
-			}
-			err := fmt.Errorf("sogou %s", msg)
-			emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventError, "", err.Error(), int(status), true, s.start)
-			return err
-		}
-		s.batch = s.batch[:0]
-		s.count = 0
-		s.seq++
+		err := fmt.Errorf("sogou %s", msg)
+		emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventError, "", err.Error(), int(status), true, s.start)
+		return err
 	}
 	return nil
 }
 
 func (s *sogouSession) Finish(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	if len(s.batch) > 0 {
-		word, status, msg, err := s.p.post(ctx, s.imei, s.startMS, s.seq, s.batch)
+	blob := make([]byte, len(s.batch))
+	copy(blob, s.batch)
+	s.batch = nil
+	seq := s.seq
+	s.mu.Unlock()
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if len(blob) > 0 {
+		word, status, msg, err := s.p.post(ctx, s.imei, s.startMS, seq, blob)
+		s.mu.Lock()
 		if err != nil {
-			if s.text == "" {
+			cur := s.text
+			s.mu.Unlock()
+			if cur == "" {
 				emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventError, "", err.Error(), 0, true, s.start)
 				return err
 			}
@@ -217,7 +275,9 @@ func (s *sogouSession) Finish(ctx context.Context) error {
 			if word != "" {
 				s.text = word
 			}
-			if status < 0 && s.text == "" {
+			cur := s.text
+			s.mu.Unlock()
+			if status < 0 && cur == "" {
 				if msg == "" {
 					msg = "识别失败"
 				}
@@ -227,14 +287,21 @@ func (s *sogouSession) Finish(ctx context.Context) error {
 			}
 		}
 	}
-	emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventFinal, s.text, "", 0, false, s.start)
+	s.mu.Lock()
+	finalText := s.text
+	s.mu.Unlock()
+	emitEvent(s.onEvent, "sogou", s.sessionID, vktypes.EventFinal, finalText, "", 0, false, s.start)
 	return nil
 }
 
 func (s *sogouSession) Cancel() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
 	s.batch = nil
+	cancel := s.sessCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	return nil
 }

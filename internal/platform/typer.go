@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -12,7 +13,7 @@ import (
 const MaxUTF16Chunk = 20
 
 // ErrTargetFocusChanged indicates that the active window, edit control, or cursor/selection
-// changed (or could not be verified) when a destructive backspace rewrite was requested.
+// changed (or user navigated cursor manually) when a streaming diff update was requested.
 var ErrTargetFocusChanged = errors.New("platform/typer: target edit focus or caret changed; destructive backspace halted")
 
 // VerifyInjectedInputCount validates that OS input synthesis (such as Win32 SendInput)
@@ -51,14 +52,14 @@ func EvalWin32EditSelection(sendOK bool, className string, selStart, selEnd uint
 	return int(selStart), int(selEnd), true
 }
 
-// ComputeDiff calculates the minimal rune-level common-prefix edit transforming prev into next.
-// It returns the number of Backspace presses required and the UTF-8 suffix to inject.
 // AtomicReplacer is an optional Backend extension that emits backspaces and a
 // UTF-8 suffix in a single OS input batch (e.g. one Win32 SendInput syscall).
 type AtomicReplacer interface {
 	ReplaceText(backspaces int, suffix string) error
 }
 
+// ComputeDiff calculates the minimal rune-level common-prefix edit transforming prev into next.
+// It returns the number of Backspace presses required and the UTF-8 suffix to inject.
 func ComputeDiff(prev, next string) (backspaces int, suffix string) {
 	i, j := 0, 0
 	for i < len(prev) && j < len(next) {
@@ -100,7 +101,7 @@ func SplitUTF16Chunks(s string, maxUnits int) [][]uint16 {
 
 // Typer performs incremental streaming dictation injection by diffing against
 // the previously emitted text while guarding against cross-window, intra-window
-// control-switch, or cursor-movement backspace deletion.
+// control-switch, or manual cursor-movement backspace deletion.
 type Typer struct {
 	backend       Backend
 	targetApp     FrontApp
@@ -109,10 +110,20 @@ type Typer struct {
 	pending       string
 	degraded      bool
 	done          bool
+	userNavigated atomic.Bool
+}
+
+// MarkUserNavigated records that a physical navigation/edit key (Tab, Arrows, Home/End,
+// PgUp/PgDn, Backspace, Delete) was pressed by the user during the streaming session,
+// halting destructive backspaces on custom-rendered editors (Chrome/Electron/WeChat/Terminal).
+func (t *Typer) MarkUserNavigated() {
+	if t != nil {
+		t.userNavigated.Store(true)
+	}
 }
 
 func (t *Typer) canAppendToTarget() bool {
-	if t.backend == nil {
+	if t.backend == nil || t.userNavigated.Load() {
 		return false
 	}
 	cur := t.backend.FrontApplication()
@@ -130,17 +141,23 @@ func (t *Typer) canAppendToTarget() bool {
 }
 
 func (t *Typer) canBackspaceTarget() bool {
-	if t.backend == nil {
+	if t.backend == nil || t.userNavigated.Load() {
 		return false
 	}
 	cur := t.backend.FrontApplication()
-	return t.targetApp.SameEditLocation(cur, t.expectedCaret)
+	// When OS reports exact caret offsets (Win32 Edit/RichEdit or macOS AX), enforce exact offset match.
+	if t.targetApp.HasCaret || cur.HasCaret {
+		return t.targetApp.SameEditLocation(cur, t.expectedCaret)
+	}
+	// On custom-rendered modern apps (Chrome_RenderWidgetHostHWND, VS Code, Cursor, WeChat, Terminal)
+	// where EM_GETSEL / AX caret offset is unavailable (HasCaret=false), allow real-time stream-diff
+	// ReplaceText as long as the exact foreground window & child FocusHandle remain unchanged and no
+	// physical navigation key was pressed.
+	return t.targetApp.Valid() && cur.Valid() && t.targetApp.SameTarget(cur)
 }
 
 // Update diffs text against what has already been typed and sends backspaces + new suffix.
-// Destructive backspaces (bs > 0) require exact edit-control AND caret/selection verification;
-// if focus/caret moved or cannot be verified, Typer halts destructive edits and stores Pending()
-// for explicit user confirmation.
+// If focus/caret moved, Typer halts destructive edits and stores Pending() for explicit confirmation.
 func (t *Typer) Update(text string) error {
 	if t.done || t.backend == nil {
 		return nil
@@ -198,7 +215,7 @@ func (t *Typer) Finish() {
 }
 
 // Degraded reports whether streaming diff was halted due to a target window, control,
-// or caret change (or unverifiable caret during a destructive backspace).
+// or caret change.
 func (t *Typer) Degraded() bool {
 	return t.degraded
 }

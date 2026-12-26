@@ -178,7 +178,13 @@ func (p *BaiduProvider) Init(cfg map[string]any, _ string) error {
 	return nil
 }
 
-func (p *BaiduProvider) Prewarm(_ context.Context) error              { return nil }
+func (p *BaiduProvider) Prewarm(ctx context.Context) error {
+	base := p.BaseURL
+	if base == "" {
+		base = baiduBaseURL
+	}
+	return warmOrigin(ctx, base)
+}
 func (p *BaiduProvider) VerifyAuth(_ context.Context, _ string) error { return nil }
 func (p *BaiduProvider) Close() error                                 { return nil }
 

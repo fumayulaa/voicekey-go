@@ -3,6 +3,8 @@ package ui
 import (
 	"fmt"
 	"math"
+	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -12,9 +14,9 @@ import (
 )
 
 const (
-	PickWidth        = 520
-	PickHeaderHeight = 44
-	PickRowHeight    = 60
+	PickWidth        = 540
+	PickHeaderHeight = 48
+	PickRowHeight    = 84
 	PickFooterHeight = 36
 	PickCornerRadius = 16
 )
@@ -31,6 +33,11 @@ var (
 // PickState holds reactive signals for the multi-channel candidate picker.
 type PickState struct {
 	Recording *ui.Signal[bool]
+	AutoStop  *ui.Signal[bool]
+	Level     *ui.Signal[float32]
+	Phase     *ui.Signal[float64]
+	HoldLabel *ui.Signal[string]
+	TapLabel  *ui.Signal[string]
 	Rows      *ui.Signal[[]controller.CandidateRow]
 	Selected  *ui.Signal[int]
 	Jev       *ui.Signal[controller.JevState]
@@ -40,6 +47,11 @@ type PickState struct {
 func NewPickState() *PickState {
 	return &PickState{
 		Recording: ui.NewSignal(false),
+		AutoStop:  ui.NewSignal(false),
+		Level:     ui.NewSignal[float32](0),
+		Phase:     ui.NewSignal[float64](0),
+		HoldLabel: ui.NewSignal("右 Alt"),
+		TapLabel:  ui.NewSignal("右 Ctrl"),
 		Rows: ui.NewSignalFunc([]controller.CandidateRow(nil), func(a, b []controller.CandidateRow) bool {
 			if len(a) != len(b) {
 				return false
@@ -59,6 +71,14 @@ func NewPickState() *PickState {
 // Apply updates PickState from a controller snapshot.
 func (st *PickState) Apply(snap controller.PickSnapshot) {
 	st.Recording.Set(snap.Recording)
+	st.AutoStop.Set(snap.AutoStop)
+	st.Level.Set(snap.Level)
+	if strings.TrimSpace(snap.HoldKeyLabel) != "" {
+		st.HoldLabel.Set(snap.HoldKeyLabel)
+	}
+	if strings.TrimSpace(snap.TapKeyLabel) != "" {
+		st.TapLabel.Set(snap.TapKeyLabel)
+	}
 	cp := make([]controller.CandidateRow, len(snap.Rows))
 	copy(cp, snap.Rows)
 	st.Rows.Set(cp)
@@ -66,15 +86,57 @@ func (st *PickState) Apply(snap controller.PickSnapshot) {
 	st.Jev.Set(snap.Jev)
 }
 
+func pickRowSlotHeight(rowCount int) int {
+	switch {
+	case rowCount <= 2:
+		return 102
+	case rowCount == 3:
+		return 90
+	default:
+		return PickRowHeight
+	}
+}
+
+func pickMaxRunesForRows(rowCount int) int {
+	switch {
+	case rowCount <= 2:
+		return 80
+	case rowCount == 3:
+		return 62
+	default:
+		return 52
+	}
+}
+
+// formatPickStreamingBody preserves multi-line streaming text (keeping the newest tail only when
+// exceeding 3-4 full lines so active speech never freezes at 28 chars) and appends a live cursor.
+func formatPickStreamingBody(text string, live bool, maxRunes int) string {
+	if text == "" {
+		return ""
+	}
+	if maxRunes < 32 {
+		maxRunes = 64
+	}
+	runes := []rune(text)
+	out := text
+	if len(runes) > maxRunes {
+		out = "…" + string(runes[len(runes)-(maxRunes-1):])
+	}
+	if live {
+		out += " ▍"
+	}
+	return out
+}
+
 // ComputePickHeight returns the exact window height for rowCount candidate rows.
 func ComputePickHeight(rowCount int) int {
 	if rowCount < 1 {
 		rowCount = 1
 	}
-	return PickHeaderHeight + rowCount*PickRowHeight + PickFooterHeight + 26
+	return PickHeaderHeight + rowCount*pickRowSlotHeight(rowCount) + PickFooterHeight + 30
 }
 
-// PickWindowOptions returns window options for the 520px floating candidate picker.
+// PickWindowOptions returns window options for the 540px floating candidate picker.
 // DisableFocus ensures showing or clicking Pick never steals keyboard focus from the user's editor.
 func PickWindowOptions(rowCount int) mygo.WindowOptions {
 	return mygo.WindowOptions{
@@ -171,6 +233,9 @@ func ResizePickWindow(w *mygo.Window, x, y, rowCount int) {
 func formatRowStatusLabel(st controller.RowState, latencyMS uint64) (string, s.Color) {
 	switch st {
 	case controller.RowListen:
+		if latencyMS > 0 {
+			return fmt.Sprintf("流式输出中 · 首字 %dms", latencyMS), waveMagenta
+		}
 		return "流式输出中", waveMagenta
 	case controller.RowWait:
 		return "收尾确认中…", hudWarnColor
@@ -186,9 +251,19 @@ func formatRowStatusLabel(st controller.RowState, latencyMS uint64) (string, s.C
 	}
 }
 
-// PickView renders the multi-channel candidate picker with live streaming partial rows,
-// 1-9/Up/Down/Enter/Esc keyboard bindings, and a Jev arbitration status badge.
+// PickView renders the multi-channel candidate picker with a live animated voice waveform header,
+// multi-line wrapped streaming rows with live ▍ cursor, 1:1 VoiceKey keyboard bindings (1-9 select/confirm,
+// Tab/Up/Down cycle, Enter commit, hotkey continuation, Esc cancel), and a Jev arbitration status badge.
 func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() {
+	grad := ui.LinearGradient{
+		Angle: 90,
+		Stops: []ui.GradientStop{
+			{Color: waveCyan, At: 0.0},
+			{Color: waveViolet, At: 0.5},
+			{Color: waveMagenta, At: 1.0},
+		},
+	}
+
 	return func() {
 		ui.Shortcut(0, ui.KeyUp, func() {
 			rows := state.Rows.Peek()
@@ -198,14 +273,16 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 			cur := state.Selected.Peek()
 			state.Selected.Set((cur + len(rows) - 1) % len(rows))
 		})
-		ui.Shortcut(0, ui.KeyDown, func() {
+		cycleNext := func() {
 			rows := state.Rows.Peek()
 			if len(rows) == 0 {
 				return
 			}
 			cur := state.Selected.Peek()
 			state.Selected.Set((cur + 1) % len(rows))
-		})
+		}
+		ui.Shortcut(0, ui.KeyDown, cycleNext)
+		ui.Shortcut(0, ui.KeyTab, cycleNext)
 		ui.Shortcut(0, ui.KeyEnter, func() {
 			if onChoose != nil {
 				onChoose(state.Selected.Peek())
@@ -220,8 +297,15 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 		for i, k := range digits {
 			idx := i
 			ui.Shortcut(0, k, func() {
-				if idx < len(state.Rows.Peek()) && onChoose != nil {
-					onChoose(idx)
+				if idx >= len(state.Rows.Peek()) {
+					return
+				}
+				if state.Selected.Peek() == idx {
+					if onChoose != nil {
+						onChoose(idx)
+					}
+				} else {
+					state.Selected.Set(idx)
 				}
 			})
 		}
@@ -238,16 +322,85 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 			)).
 			Children(func() {
 				ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
-					// Header row + Jev badge.
+					// Header row: Live voice waveform + recording/completion state + Jev badge.
 					ui.Row().
 						Style(s.Of(s.Width(s.Fill), s.Height(PickHeaderHeight-12), s.Align(s.Center), s.Justify(s.SpaceBetween))).
 						Children(func() {
-							ui.Text(func() string {
-								if state.Recording.Get() {
-									return "多通道并发流式听写中..."
-								}
-								return "选择最佳识别结果"
-							}).Style(s.Of(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(hudTextMain)))
+							ui.Row().Style(s.Of(s.Gap(10), s.Align(s.Center))).Children(func() {
+								// Live 3-wave voice visualizer well (matches Pick.svelte Wave header).
+								ui.Box().
+									Style(s.Of(
+										s.Width(116),
+										s.Height(28),
+										s.Radius(8),
+										s.Background(hudWaveWellBg),
+										s.BorderWidth(1),
+										s.BorderColor(pickBorder),
+									)).
+									Draw(func(p *ui.Painter, r ui.Rect) {
+										rec := state.Recording.Peek()
+										lvl := state.Level.Peek()
+										ph := state.Phase.Peek()
+										p.AnimationFrameRate(60)
+										if rec {
+											state.Phase.Set(ph + 0.16)
+											p.RepaintAfter(16 * time.Millisecond)
+										}
+										padX := float32(8.0)
+										innerW := r.W - padX*2
+										if innerW <= 6 {
+											return
+										}
+										cy := r.Y + r.H*0.5
+										p.Fill(ui.Rect{X: r.X + padX, Y: cy - 0.5, W: innerW, H: 1}, s.Hex("#262d42"), 0)
+										ampBase := float32(2.2)
+										if rec {
+											ampBase = 3.2 + lvl*8.5
+										}
+										for w := range 3 {
+											var path ui.Path
+											freq := 0.068 + float64(w)*0.022
+											phaseOff := ph + float64(w)*1.4
+											amp := ampBase * (1.0 - float32(w)*0.22)
+											const steps = 28
+											for step := 0; step <= steps; step++ {
+												t := float32(step) / float32(steps)
+												x := r.X + padX + t*innerW
+												env := float32(math.Sin(float64(t) * math.Pi))
+												y := cy + float32(math.Sin(float64(x)*freq+phaseOff))*amp*env
+												if step == 0 {
+													path.MoveTo(x, y)
+												} else {
+													path.LineTo(x, y)
+												}
+											}
+											p.StrokePathGradient(&path, float32(2.1-float32(w)*0.4), grad)
+										}
+									})
+
+								ui.Text(func() string {
+									if state.Recording.Get() {
+										if state.AutoStop.Get() {
+											return fmt.Sprintf("聆听中 · 再按 %s 结束", state.TapLabel.Get())
+										}
+										return fmt.Sprintf("聆听中 · 松开 %s 结束", state.HoldLabel.Get())
+									}
+									rows := state.Rows.Get()
+									waiting := 0
+									done := 0
+									for _, r := range rows {
+										if r.State == controller.RowListen || r.State == controller.RowWait {
+											waiting++
+										} else if r.State == controller.RowFinal {
+											done++
+										}
+									}
+									if waiting > 0 && len(rows) > 0 {
+										return fmt.Sprintf("定稿确认中 %d/%d", done, len(rows))
+									}
+									return "● 全部完成 · 可续说或上屏"
+								}).Style(s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(hudTextMain), s.SingleLine(true)))
+							})
 
 							ui.Box().
 								Style(s.Of(s.PaddingX(10), s.PaddingY(4), s.Radius(10), s.Background(pickBadgeBg))).
@@ -259,16 +412,18 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 										case controller.JevFailed:
 											return "Jev 已跳过"
 										default:
-											return "1-9 秒选上屏"
+											return "1-9 选行 / 确认"
 										}
-									}).Style(s.Of(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(waveCyan)))
+									}).Style(s.Of(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(waveCyan), s.SingleLine(true)))
 								})
 						})
 
-					// Candidate rows (reactive).
+					// Candidate rows (reactive, multi-line wrapped streaming text).
 					ui.Dynamic(func() {
 						rows := state.Rows.Get()
 						sel := state.Selected.Get()
+						slotH := pickRowSlotHeight(len(rows)) - 6
+						maxRunes := pickMaxRunesForRows(len(rows))
 						ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
 							if len(rows) == 0 {
 								ui.Text("暂无候选结果").Style(s.Of(s.FontSize(12), s.TextColor(hudTextMute)))
@@ -287,7 +442,7 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 								ui.Box().
 									Style(s.Of(
 										s.Width(s.Fill),
-										s.Height(PickRowHeight-6),
+										s.Height(slotH),
 										s.PaddingX(12),
 										s.PaddingY(8),
 										s.Radius(10),
@@ -313,7 +468,7 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 															ui.Box().
 																Style(s.Of(s.PaddingX(6), s.PaddingY(1), s.Radius(6), s.Background(pickSelPill))).
 																Children(func() {
-																	ui.Text("↵ 候选").Style(s.Of(s.FontSize(9), s.FontWeight(s.Bold), s.TextColor(hudTextMain)))
+																	ui.Text("↵ 已选中").Style(s.Of(s.FontSize(9), s.FontWeight(s.Bold), s.TextColor(hudTextMain)))
 																})
 														}
 													})
@@ -321,33 +476,38 @@ func PickView(state *PickState, onChoose func(idx int), onCancel func()) func() 
 												})
 											body := rowData.Text
 											bodyColor := hudTextMain
+											isLive := rowData.State == controller.RowListen || rowData.State == controller.RowWait
 											if rowData.Err != "" {
 												body = rowData.Err
 												bodyColor = hudErrColor
 											} else if body == "" {
 												if rowData.State == controller.RowListen {
-													body = "正在接收 20ms 流式语音帧..."
+													body = "正在接收 16kHz/20ms 实时流式语音帧..."
 												} else {
 													body = "等待云端返回..."
 												}
 												bodyColor = hudTextMute
-											} else if rowData.State == controller.RowListen {
-												body = FormatStreamingPreview(body, true, true, 28)
 											} else {
-												body = FormatStreamingPreview(body, false, false, 30)
+												body = formatPickStreamingBody(body, isLive, maxRunes)
 											}
-											ui.Text(body).Style(s.Of(s.FontSize(13), s.TextColor(bodyColor), s.SingleLine(true)))
+											ui.Text(body).Style(s.Of(s.FontSize(13), s.TextColor(bodyColor)))
 										})
 									})
 							}
 						})
 					})
 
-					// Footer hint.
+					// Footer hint matching 1:1 VoiceKey shortcuts + multi-segment continuation.
 					ui.Row().
 						Style(s.Of(s.Width(s.Fill), s.Height(PickFooterHeight-12), s.Justify(s.SpaceBetween), s.Align(s.Center))).
 						Children(func() {
-							ui.Text("↑/↓ 切换 · Enter 或 1-9 上屏（自动还原目标窗口焦点） · Esc 取消").Style(s.Of(s.FontSize(11), s.TextColor(hudTextMute)))
+							ui.Text(func() string {
+								n := len(state.Rows.Get())
+								if n < 1 {
+									n = 2
+								}
+								return fmt.Sprintf("1-%d 选行/确认 · Tab/↑↓ 切换 · Enter 上屏 · 再按快捷键续说 · Esc 取消", n)
+							}).Style(s.Of(s.FontSize(11), s.TextColor(hudTextMute), s.SingleLine(true)))
 						})
 				})
 			})

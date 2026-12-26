@@ -266,18 +266,27 @@ func IsHotkeyHookActive() bool {
 func winLLKeyboardProc(code int32, wParam, lParam uintptr) uintptr {
 	if code == hcAction && lParam != 0 {
 		k := (*kbdLLHookStruct)(unsafe.Pointer(lParam))
-		if k.dwExtraInfo != MagicUserData && k.vkCode < 256 {
+		vk, ignore := NormalizeWinLLKey(k.vkCode, k.scanCode, k.flags)
+		if !ignore && k.dwExtraInfo != MagicUserData && vk < 256 {
 			msg := uint32(wParam)
 			pressed := msg == wmKeyDown || msg == wmSysKeyDown
+			_, _, isMod := LookupModifier(vk)
 
 			winHookMu.Lock()
-			repeat := pressed && winKeyDown[k.vkCode]
-			winKeyDown[k.vkCode] = pressed
+			if !isMod && pressed {
+				// Resync modifier table against physical state so UAC / Win+L desktop switches never leave stuck modifiers.
+				for _, mvk := range []uint16{0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C} {
+					if winKeyDown[mvk] && !isWinKeyPhysicallyDown(mvk) {
+						winKeyDown[mvk] = false
+					}
+				}
+			}
+			repeat := pressed && winKeyDown[vk]
+			winKeyDown[vk] = pressed
 			mods := winModsFromDown(&winKeyDown)
 			fn := winActiveHook
 			winHookMu.Unlock()
 
-			_, _, isMod := LookupModifier(k.vkCode)
 			var kind KeyKind
 			var chars string
 			if isMod {
@@ -288,7 +297,7 @@ func winLLKeyboardProc(code int32, wParam, lParam uintptr) uintptr {
 				}
 			} else if pressed {
 				kind = KeyDown
-				c, _, _ := procMapVirtualKeyW.Call(uintptr(k.vkCode), mapvkVKToChar)
+				c, _, _ := procMapVirtualKeyW.Call(uintptr(vk), mapvkVKToChar)
 				if ch := rune(c & 0x7FFF); ch != 0 {
 					chars = string(ch)
 				}
@@ -296,7 +305,7 @@ func winLLKeyboardProc(code int32, wParam, lParam uintptr) uintptr {
 				kind = KeyUp
 			}
 
-			if fn != nil && fn(KeyEvent{Kind: kind, Code: k.vkCode, Mods: mods, Repeat: repeat, Chars: chars}) {
+			if fn != nil && fn(KeyEvent{Kind: kind, Code: vk, Mods: mods, Repeat: repeat, Chars: chars}) {
 				return 1
 			}
 		}
@@ -499,7 +508,7 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 	// Guard against residual Alt / Shift / Win modifier states (e.g. immediately after
 	// releasing Right Alt hold-to-talk) turning Ctrl+V into Ctrl+Alt+V (Paste Special).
 	inputs := make([]winInput, 0, 10)
-	for _, modVK := range []uint16{0xA4, 0xA5, 0xA0, 0xA1, 0x5B, 0x5C} {
+	for _, modVK := range []uint16{0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1, 0x5B, 0x5C} {
 		if isWinKeyPhysicallyDown(modVK) {
 			inputs = append(inputs, makeKeyInput(modVK, 0, keyeventfKeyUp))
 		}
@@ -986,28 +995,40 @@ func LookupSpecial(code uint32) Special {
 		return SpecialUp
 	case vkDown:
 		return SpecialDown
-	case 0x30:
+	case 0x09:
+		return SpecialTab
+	case 0x30, 0x60:
 		return SpecialDigit0
-	case 0x31:
+	case 0x31, 0x61:
 		return SpecialDigit1
-	case 0x32:
+	case 0x32, 0x62:
 		return SpecialDigit2
-	case 0x33:
+	case 0x33, 0x63:
 		return SpecialDigit3
-	case 0x34:
+	case 0x34, 0x64:
 		return SpecialDigit4
-	case 0x35:
+	case 0x35, 0x65:
 		return SpecialDigit5
-	case 0x36:
+	case 0x36, 0x66:
 		return SpecialDigit6
-	case 0x37:
+	case 0x37, 0x67:
 		return SpecialDigit7
-	case 0x38:
+	case 0x38, 0x68:
 		return SpecialDigit8
-	case 0x39:
+	case 0x39, 0x69:
 		return SpecialDigit9
 	default:
 		return SpecialNone
+	}
+}
+
+// IsNavigationKey reports whether code moves the text caret or switches focused fields.
+func IsNavigationKey(code uint32) bool {
+	switch code {
+	case 0x08, 0x09, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1048,11 +1069,11 @@ func IsFunctionKey(code uint32) bool {
 
 func AvailableHoldKeys() []HoldKey {
 	return []HoldKey{
-		{ID: "ralt", Code: 0xA5, Name: "右 Alt"},
-		{ID: "rctrl", Code: 0xA3, Name: "右 Ctrl"},
-		{ID: "rshift", Code: 0xA1, Name: "右 Shift"},
-		{ID: "rwin", Code: 0x5C, Name: "右 Win"},
-		{ID: "lalt", Code: 0xA4, Name: "左 Alt"},
+		{ID: "rightAlt", Code: 0xA5, Name: "右 Alt"},
+		{ID: "rightCtrl", Code: 0xA3, Name: "右 Ctrl"},
+		{ID: "rightShift", Code: 0xA1, Name: "右 Shift"},
+		{ID: "rightWin", Code: 0x5C, Name: "右 Win"},
+		{ID: "leftAlt", Code: 0xA4, Name: "左 Alt"},
 		{ID: "f13", Code: 0x7C, Name: "F13"},
 	}
 }

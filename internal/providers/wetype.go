@@ -781,6 +781,7 @@ type wetypeSession struct {
 	start     time.Time
 
 	mu       sync.Mutex
+	stateMu  sync.Mutex
 	packets  [][]byte
 	seq      uint64
 	total    int
@@ -832,31 +833,46 @@ func (s *wetypeSession) uploadBatch(ctx context.Context, batch [][]byte, isEnd b
 }
 
 func (s *wetypeSession) PushFrame(ctx context.Context, frame vktypes.EncodedFrame) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
 	if s.closed {
+		s.stateMu.Unlock()
 		return nil
 	}
 	pkt := make([]byte, len(frame.RawBytes))
 	copy(pkt, frame.RawBytes)
 	s.packets = append(s.packets, pkt)
-	if len(s.packets) >= wetypePacketsPerRequest {
-		batch := s.packets
-		s.packets = nil
-		return s.uploadBatch(ctx, batch, false)
+	if len(s.packets) < wetypePacketsPerRequest {
+		s.stateMu.Unlock()
+		return nil
 	}
-	return nil
+	batch := s.packets
+	s.packets = nil
+	s.stateMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	closed := s.closed
+	s.stateMu.Unlock()
+	if closed {
+		return nil
+	}
+	return s.uploadBatch(ctx, batch, false)
 }
 
 func (s *wetypeSession) Finish(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
 	if s.closed {
+		s.stateMu.Unlock()
 		return nil
 	}
 	s.closed = true
 	batch := s.packets
 	s.packets = nil
+	s.stateMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.uploadBatch(ctx, batch, true); err != nil {
 		s.c.close()
 		emitEvent(s.onEvent, "wetype", s.sessionID, vktypes.EventError, "", err.Error(), 0, true, s.start)
@@ -895,13 +911,14 @@ func (s *wetypeSession) Finish(ctx context.Context) error {
 }
 
 func (s *wetypeSession) Cancel() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
 	if s.closed {
+		s.stateMu.Unlock()
 		return nil
 	}
 	s.closed = true
 	s.packets = nil
+	s.stateMu.Unlock()
 	s.c.close()
 	return nil
 }

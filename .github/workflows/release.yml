@@ -21,7 +21,7 @@ jobs:
       - name: Build 3 Common-Platform Archives & Debian Package (darwin/arm64, windows/amd64, linux/amd64)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-1.0.6}"
+          VERSION="${VERSION:-1.0.7}"
           chmod +x scripts/build-all.sh scripts/package-linux.sh
           VERSION="$VERSION" ./scripts/build-all.sh
           VERSION="$VERSION" ./scripts/package-linux.sh
@@ -49,7 +49,7 @@ jobs:
       - name: Package VoiceKey.app & DMG (darwin/arm64)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-1.0.6}"
+          VERSION="${VERSION:-1.0.7}"
           chmod +x scripts/package-macos.sh
           VERSION="$VERSION" ./scripts/package-macos.sh
       - uses: actions/upload-artifact@v4

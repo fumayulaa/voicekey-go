@@ -225,6 +225,14 @@ func TestPickModeManualChoiceCancelsJevAndRestoresFocus(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
+	// First press of Digit 2 focuses row 2 (index 1) and cancels Jev without premature paste (1:1 VoiceKey parity).
+	if err := ctl.HandlePickKey(context.Background(), platform.SpecialDigit2); err != nil {
+		t.Fatal(err)
+	}
+	if ctl.SelectedIndex() != 1 || ctl.Mode() != ModePick {
+		t.Fatalf("expected first Digit2 press to focus row 1 in ModePick, got sel=%d mode=%s", ctl.SelectedIndex(), ctl.Mode())
+	}
+	// Second press of Digit 2 commits the focused row 2 candidate!
 	if err := ctl.HandlePickKey(context.Background(), platform.SpecialDigit2); err != nil {
 		t.Fatal(err)
 	}

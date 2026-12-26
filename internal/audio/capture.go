@@ -335,6 +335,7 @@ type MyGoCapture struct {
 	sink         func(pcm []int16, level float32)
 	watchGen     uint64
 	watchCancel  context.CancelFunc
+	workerStop   chan struct{}
 }
 
 // NewMyGoCapture constructs a microphone Capture using mygo's audiocapture plugin.
@@ -394,10 +395,15 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 	}
 	backend := c.Backend
 
-	openAndStart := func(devID string) (*audiocapture.Recorder, error) {
+	type asyncFrame struct {
+		pcm   []int16
+		level float32
+	}
+	openAndStart := func(devID string) (*audiocapture.Recorder, chan asyncFrame, error) {
 		var sliceMu sync.Mutex
 		pending := make([]int16, 0, FrameSamples*2)
 		var scratch []int16
+		frameCh := make(chan asyncFrame, 256)
 
 		rec, err := audiocapture.Open(audiocapture.Options{
 			DeviceID:      devID,
@@ -414,35 +420,31 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 					remaining := copy(pending, pending[FrameSamples:])
 					pending = pending[:remaining]
 					level, _ := ComputeLevelDBFS(frame)
-					sliceMu.Unlock()
-
-					c.mu.Lock()
-					cb := c.sink
-					c.mu.Unlock()
-					if cb != nil {
-						cb(frame, level)
+					select {
+					case frameCh <- asyncFrame{pcm: frame, level: level}:
+					default:
 					}
-					sliceMu.Lock()
 				}
 				sliceMu.Unlock()
 			},
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := rec.Start(); err != nil {
 			_ = rec.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		return rec, nil
+		return rec, frameCh, nil
 	}
 
-	rec, err := openAndStart(preferredID)
+	rec, frameCh, err := openAndStart(preferredID)
 	usedFallback := false
 	activeDev := preferredID
 	if err != nil && preferredID != "" {
-		if fbRec, fbErr := openAndStart(""); fbErr == nil {
+		if fbRec, fbCh, fbErr := openAndStart(""); fbErr == nil {
 			rec = fbRec
+			frameCh = fbCh
 			err = nil
 			usedFallback = true
 			activeDev = ""
@@ -453,6 +455,25 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 		c.mu.Unlock()
 		return err
 	}
+
+	stopWorker := make(chan struct{})
+	c.workerStop = stopWorker
+	go func() {
+		for {
+			select {
+			case <-stopWorker:
+				return
+			case af := <-frameCh:
+				c.mu.Lock()
+				cb := c.sink
+				running := c.running
+				c.mu.Unlock()
+				if running && cb != nil {
+					cb(af.pcm, af.level)
+				}
+			}
+		}
+	}()
 
 	c.rec = rec
 	c.running = true
@@ -495,6 +516,10 @@ func (c *MyGoCapture) stopIfGen(gen uint64) {
 	c.rec = nil
 	c.running = false
 	c.sink = nil
+	if c.workerStop != nil {
+		close(c.workerStop)
+		c.workerStop = nil
+	}
 	if c.watchCancel != nil {
 		c.watchCancel()
 		c.watchCancel = nil
@@ -512,6 +537,10 @@ func (c *MyGoCapture) Stop() error {
 	c.rec = nil
 	c.running = false
 	c.sink = nil
+	if c.workerStop != nil {
+		close(c.workerStop)
+		c.workerStop = nil
+	}
 	c.watchGen++
 	if c.watchCancel != nil {
 		c.watchCancel()

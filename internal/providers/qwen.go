@@ -104,12 +104,26 @@ func (a qwenAuth) query() string {
 }
 
 type qwenConn struct {
+	mu        sync.Mutex
 	auth      qwenAuth
 	conn      *websocket.Conn
 	dead      bool
 	sessionID string
 	roundID   string
 	attached  bool
+}
+
+func (c *qwenConn) isDead() bool {
+	c.mu.Lock()
+	d := c.dead
+	c.mu.Unlock()
+	return d
+}
+
+func (c *qwenConn) markDead() {
+	c.mu.Lock()
+	c.dead = true
+	c.mu.Unlock()
 }
 
 func openQwenConn(ctx context.Context, dataDir, wsURL string) (*qwenConn, error) {
@@ -125,13 +139,14 @@ func openQwenConn(ctx context.Context, dataDir, wsURL string) (*qwenConn, error)
 }
 
 func (c *qwenConn) close() {
-	c.dead = true
+	c.markDead()
 	if c.conn != nil {
 		_ = c.conn.Close(websocket.StatusNormalClosure, "")
 	}
 }
 
 func (c *qwenConn) noteSession(id, round string) {
+	c.mu.Lock()
 	c.sessionID = id
 	if round != "" {
 		c.roundID = round
@@ -139,12 +154,28 @@ func (c *qwenConn) noteSession(id, round string) {
 		c.roundID = "ro_" + id + "_0"
 	}
 	c.attached = true
+	c.mu.Unlock()
+}
+
+func (c *qwenConn) setRoundID(round string) {
+	c.mu.Lock()
+	c.roundID = round
+	c.mu.Unlock()
+}
+
+func (c *qwenConn) ids() (sessID, roundID string, attached bool) {
+	c.mu.Lock()
+	sessID, roundID, attached = c.sessionID, c.roundID, c.attached
+	c.mu.Unlock()
+	return
 }
 
 func (c *qwenConn) reset() {
+	c.mu.Lock()
 	c.attached = false
 	c.sessionID = ""
 	c.roundID = ""
+	c.mu.Unlock()
 }
 
 func (c *qwenConn) attachPacket() []byte {
@@ -185,12 +216,13 @@ func (c *qwenConn) attachPacket() []byte {
 }
 
 func (c *qwenConn) base(route string) *pb.Buf {
+	sid, rid, _ := c.ids()
 	return pb.New().
 		S(1, route).
 		S(2, c.auth.chid).
 		KV(3, "clt-acs-reqt", strconv.FormatInt(nowMS(), 10)).
-		KV(4, "roundId", c.roundID).
-		KV(4, "sessionId", c.sessionID)
+		KV(4, "roundId", rid).
+		KV(4, "sessionId", sid)
 }
 
 func (c *qwenConn) asrSend(pcm []byte) []byte {
@@ -203,21 +235,24 @@ func (c *qwenConn) asrComplete() []byte {
 }
 
 func (c *qwenConn) ensureAttach(ctx context.Context) error {
-	if c.attached && c.sessionID != "" {
+	if sid, _, att := c.ids(); att && sid != "" {
 		return nil
 	}
 	if err := c.conn.Write(ctx, websocket.MessageBinary, c.attachPacket()); err != nil {
-		c.dead = true
+		c.markDead()
 		return err
 	}
 	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) && c.sessionID == "" {
+	for time.Now().Before(deadline) {
+		if sid, _, _ := c.ids(); sid != "" {
+			break
+		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_, data, err := c.conn.Read(readCtx)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
-				c.dead = true
+				c.markDead()
 				return ctx.Err()
 			}
 			continue
@@ -232,8 +267,8 @@ func (c *qwenConn) ensureAttach(ctx context.Context) error {
 			c.noteSession(v.Data.SessionID, v.Data.RoundID)
 		}
 	}
-	if c.sessionID == "" {
-		c.dead = true
+	if sid, _, _ := c.ids(); sid == "" {
+		c.markDead()
 		return errors.New("qwen attach missing sessionId")
 	}
 	return nil
@@ -306,7 +341,7 @@ func (p *QwenProvider) VerifyAuth(_ context.Context, _ string) error { return ni
 
 func (p *QwenProvider) Prewarm(ctx context.Context) error {
 	p.mu.Lock()
-	if p.conn != nil && !p.conn.dead {
+	if p.conn != nil && !p.conn.isDead() {
 		p.mu.Unlock()
 		return nil
 	}
@@ -316,7 +351,7 @@ func (p *QwenProvider) Prewarm(ctx context.Context) error {
 		return err
 	}
 	p.mu.Lock()
-	if p.conn == nil || p.conn.dead {
+	if p.conn == nil || p.conn.isDead() {
 		p.conn = c
 	} else {
 		c.close()
@@ -341,7 +376,7 @@ func (p *QwenProvider) take(ctx context.Context, fresh bool) (*qwenConn, bool, e
 		c := p.conn
 		p.conn = nil
 		p.mu.Unlock()
-		if c != nil && !c.dead {
+		if c != nil && !c.isDead() {
 			return c, true, nil
 		}
 	}
@@ -354,12 +389,12 @@ func (p *QwenProvider) take(ctx context.Context, fresh bool) (*qwenConn, bool, e
 }
 
 func (p *QwenProvider) put(c *qwenConn) {
-	if c == nil || c.dead {
+	if c == nil || c.isDead() {
 		return
 	}
 	c.reset()
 	p.mu.Lock()
-	if p.conn == nil || p.conn.dead {
+	if p.conn == nil || p.conn.isDead() {
 		p.conn = c
 	} else {
 		c.close()
@@ -433,7 +468,7 @@ func (s *qwenSession) handlePayload(data []byte) {
 				}
 				if nr, ok := dm["newRoundId"].(string); ok && nr != "" {
 					s.mu.Lock()
-					s.c.roundID = nr
+					s.c.setRoundID(nr)
 					if !s.asrDone {
 						s.asrDone = true
 						close(s.doneCh)
@@ -483,7 +518,7 @@ func (s *qwenSession) PushFrame(ctx context.Context, frame vktypes.EncodedFrame)
 
 	for _, ch := range chunks {
 		if err := s.c.conn.Write(ctx, websocket.MessageBinary, s.c.asrSend(ch)); err != nil {
-			s.c.dead = true
+			s.c.markDead()
 			return err
 		}
 	}

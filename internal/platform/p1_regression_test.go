@@ -283,3 +283,123 @@ func TestP1VerifyInjectedInputCountCatchesUIPIZeroAndPartialSendInput(t *testing
 		t.Fatal("expected partial SendInput (2/4) to return non-nil error")
 	}
 }
+
+
+type atomicChromeBackend struct {
+	focusSwitchingBackend
+	replaceCalls int
+}
+
+func (b *atomicChromeBackend) ReplaceText(bs int, suffix string) error {
+	b.replaceCalls++
+	b.backsp += bs
+	runes := []rune(b.typed)
+	if bs <= len(runes) {
+		b.typed = string(runes[:len(runes)-bs]) + suffix
+	}
+	return nil
+}
+
+func TestV107ModernAppStreamDiffWithoutEMGetSelAndUserNavigationGuard(t *testing.T) {
+	// Simulate Chrome / VS Code / WeChat (HasCaret = false, valid Handle & FocusHandle)
+	bk := &atomicChromeBackend{
+		focusSwitchingBackend: focusSwitchingBackend{
+			front: FrontApp{
+				Name:        "Chrome",
+				PID:         888,
+				Handle:      0x2000,
+				FocusHandle: 0xC100,
+				HasCaret:    false,
+			},
+		},
+	}
+	typer := NewTyperForTarget(bk, bk.front)
+
+	if err := typer.Update("今天天气真不错"); err != nil {
+		t.Fatalf("initial stream append failed: %v", err)
+	}
+	// Dynamic ASR punctuation/word revision (bs = 2) MUST succeed on Chrome without false FocusChangedWarning!
+	if err := typer.Update("今天天气非常好！"); err != nil {
+		t.Fatalf("expected live stream-diff rewrite on Chrome (HasCaret=false) to succeed, got %v", err)
+	}
+	if bk.replaceCalls != 1 || bk.typed != "今天天气非常好！" {
+		t.Fatalf("expected atomic ReplaceText -> '今天天气非常好！', got calls=%d typed=%q", bk.replaceCalls, bk.typed)
+	}
+
+	// Simulate user pressing physical Arrow/Tab key during streaming -> MarkUserNavigated halts destructive backspace!
+	typer.MarkUserNavigated()
+	if err := typer.Update("今天天气一般"); !errors.Is(err, ErrTargetFocusChanged) {
+		t.Fatalf("expected ErrTargetFocusChanged after user physical navigation key, got %v", err)
+	}
+	if !typer.Degraded() || typer.Pending() != "今天天气一般" {
+		t.Fatalf("expected degraded pending='今天天气一般', got degraded=%v pending=%q", typer.Degraded(), typer.Pending())
+	}
+}
+
+func TestV107WinLLNormalizeExtendedModifiersAndAltGrSyntheticCtrlImmunity(t *testing.T) {
+	if vk, ign := NormalizeWinLLKey(0x11, 0x1D, 0x01); ign || vk != 0xA3 {
+		t.Fatalf("expected extended VK_CONTROL -> 0xA3 (Right Ctrl), got 0x%X ign=%v", vk, ign)
+	}
+	if vk, ign := NormalizeWinLLKey(0x12, 0x38, 0x01); ign || vk != 0xA5 {
+		t.Fatalf("expected extended VK_MENU -> 0xA5 (Right Alt), got 0x%X ign=%v", vk, ign)
+	}
+	if vk, ign := NormalizeWinLLKey(0x10, 0x36, 0x00); ign || vk != 0xA1 {
+		t.Fatalf("expected scanCode 0x36 VK_SHIFT -> 0xA1 (Right Shift), got 0x%X ign=%v", vk, ign)
+	}
+	if _, ign := NormalizeWinLLKey(0xA2, 0x21D, 0x00); !ign {
+		t.Fatal("expected synthetic AltGr Left Ctrl (scanCode 0x21D) to be ignored")
+	}
+
+	// Releasing an unrelated modifier (KeyModifierUp) while Hold key is pressed must NOT cancel pending LongPress!
+	var events []HotEvent
+	var timers []func()
+	now := time.Unix(9000, 0)
+	hm := NewHotkeyMachine(true, nil, func(ev HotEvent) { events = append(events, ev) })
+	hm.SetClockAndScheduler(func() time.Time { return now }, func(_ time.Duration, fn func()) { timers = append(timers, fn) })
+
+	hold := hm.Config().Hold
+	var otherMod uint32
+	for _, hk := range AvailableHoldKeys() {
+		if hk.Code != hold {
+			if _, _, ok := LookupModifier(hk.Code); ok {
+				otherMod = hk.Code
+				break
+			}
+		}
+	}
+	if otherMod != 0 {
+		hm.Handle(KeyEvent{Kind: KeyModifierDown, Code: hold})
+		// Unrelated modifier UP arrives before 300ms:
+		hm.Handle(KeyEvent{Kind: KeyModifierUp, Code: otherMod})
+		now = now.Add(350 * time.Millisecond)
+		timers[0]()
+		hm.Handle(KeyEvent{Kind: KeyModifierUp, Code: hold})
+		if len(events) != 3 || events[1].Kind != HotLongPress || events[2].Kind != HotRelease {
+			t.Fatalf("expected unrelated KeyModifierUp NOT to cancel Hold key, got %+v", events)
+		}
+	}
+}
+
+
+func TestV107ResolveHoldKeyCodeAliasesAndDefaultTapNoCollision(t *testing.T) {
+	def := DefaultHotkeyConfig()
+	if def.Hold == 0 || def.Tap == nil || def.Tap.Code == 0 {
+		t.Fatalf("expected valid default Hold & Tap, got %+v", def)
+	}
+	if def.Hold == def.Tap.Code {
+		t.Fatalf("default Hold (0x%X) MUST NOT collide with default Tap (0x%X)", def.Hold, def.Tap.Code)
+	}
+	for _, hk := range AvailableHoldKeys() {
+		got, ok := ResolveHoldKeyCode(hk.ID)
+		if !ok || got != hk.Code {
+			t.Fatalf("ResolveHoldKeyCode(%q) = (0x%X, %v), want 0x%X", hk.ID, got, ok, hk.Code)
+		}
+	}
+	rctrl1, _ := ResolveHoldKeyCode("rctrl")
+	rctrl2, _ := ResolveHoldKeyCode("rightCtrl")
+	ralt1, _ := ResolveHoldKeyCode("ralt")
+	ralt2, _ := ResolveHoldKeyCode("rightAlt")
+	if rctrl1 != rctrl2 || ralt1 != ralt2 || rctrl1 == ralt1 {
+		t.Fatalf("alias mismatch: rctrl=(0x%X,0x%X) ralt=(0x%X,0x%X)", rctrl1, rctrl2, ralt1, ralt2)
+	}
+}

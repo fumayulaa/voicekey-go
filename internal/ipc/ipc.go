@@ -30,6 +30,7 @@ const (
 	MethodMicList               = "mic.list"
 	MethodSettingsSetMic        = "settings.set_mic"
 	MethodDaemonQuit            = "daemon.quit"
+	MethodDaemonRestart         = "daemon.restart"
 )
 
 // SetMicParams configures preferred microphone by ID, display name, or 'default'.
@@ -51,7 +52,7 @@ type SimHotParams struct {
 
 // PickParams drives candidate navigation/selection via IPC.
 type PickParams struct {
-	Key string `json:"key"` // "1".."9", "up", "down", "enter", "esc"
+	Key string `json:"key"` // "1".."9", "tab", "up", "down", "enter", "esc"
 }
 
 // TestWAVParams runs an end-to-end streaming recognition test on a 16kHz mono WAV file.

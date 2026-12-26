@@ -1,6 +1,7 @@
 // Package controller implements the decoupled VoiceKey orchestration state
 // machine (Idle, Single, Pick, Compare) connecting platform hooks, microphone
-// capture, isolated per-slot Opus encoding, recognition providers, and Jev pick.
+// capture, isolated per-slot non-blocking Opus encoding, recognition providers,
+// multi-segment continuation (ResumeSession), and Jev candidate arbitration.
 package controller
 
 import (
@@ -42,6 +43,7 @@ const (
 	DefaultVolumeRestoreWait = 450 * time.Millisecond
 	DefaultPickGrace         = 2500 * time.Millisecond
 	FocusRestoreDelay        = 80 * time.Millisecond
+	PickLevelEmitInterval    = 33 * time.Millisecond
 )
 
 type capturePhase uint8
@@ -49,7 +51,6 @@ type capturePhase uint8
 const (
 	phaseIdle capturePhase = iota
 	phasePrewarm
-	phaseStarting // provider StartSession handshakes or ordered preroll/queue flush in flight
 	phaseLive
 	phaseStopping
 )
@@ -57,15 +58,6 @@ const (
 type bufferedFrame struct {
 	pcm   []int16
 	level float32
-}
-
-// genAudioQueue isolates per-generation handshake frames and sequence numbering so a
-// cancelled older generation exiting its flush loop can never zero or corrupt a newer
-// generation's buffered frames.
-type genAudioQueue struct {
-	gen          uint64
-	handshakeBuf []bufferedFrame
-	seq          uint32
 }
 
 // SlotOpusEncoder is a dedicated per-session-slot stateful Opus encoder instance.
@@ -147,12 +139,12 @@ const (
 
 // CandidateRow is a snapshot of one channel's progress in Pick or Compare mode.
 type CandidateRow struct {
-	ProviderID string `json:"provider_id"`
-	Name       string `json:"name"`
-	Text       string `json:"text"`
+	ProviderID string   `json:"provider_id"`
+	Name       string   `json:"name"`
+	Text       string   `json:"text"`
 	State      RowState `json:"state"`
-	LatencyMS  uint64 `json:"latency_ms"`
-	Err        string `json:"err,omitempty"`
+	LatencyMS  uint64   `json:"latency_ms"`
+	Err        string   `json:"err,omitempty"`
 }
 
 // HudSnapshot is pushed to the floating HUD view.
@@ -169,11 +161,15 @@ type HudSnapshot struct {
 
 // PickSnapshot is pushed to the Pick candidate panel view.
 type PickSnapshot struct {
-	Mode      Mode
-	Recording bool
-	Rows      []CandidateRow
-	Selected  int
-	Jev       JevState
+	Mode         Mode
+	Recording    bool
+	AutoStop     bool
+	Level        float32
+	HoldKeyLabel string
+	TapKeyLabel  string
+	Rows         []CandidateRow
+	Selected     int
+	Jev          JevState
 }
 
 // Settings holds runtime controller preferences.
@@ -183,6 +179,8 @@ type Settings struct {
 	PickMode            bool
 	PickCounts          map[string]int
 	LastPick            string
+	HoldKeyLabel        string
+	TapKeyLabel         string
 	StreamTyping        bool
 	LiveTextDisabled    bool
 	SilenceStopDisabled bool
@@ -207,6 +205,8 @@ func DefaultSettings() Settings {
 		PostStopTimeout:   DefaultPostStopTimeout,
 		PickGrace:         DefaultPickGrace,
 		VolumeFraction:    0.25,
+		HoldKeyLabel:      "右 Alt",
+		TapKeyLabel:       "右 Ctrl",
 	}
 }
 
@@ -226,6 +226,12 @@ func (s *Settings) sanitize() {
 	if s.PickGrace <= 0 {
 		s.PickGrace = DefaultPickGrace
 	}
+	if strings.TrimSpace(s.HoldKeyLabel) == "" {
+		s.HoldKeyLabel = "右 Alt"
+	}
+	if strings.TrimSpace(s.TapKeyLabel) == "" {
+		s.TapKeyLabel = "右 Ctrl"
+	}
 }
 
 // Callbacks receive decoupled UI updates from the controller.
@@ -235,6 +241,58 @@ type Callbacks struct {
 	OnCompare         func([]CandidateRow)
 	OnChime           func(audio.SoundEvent)
 	OnCandidateChosen func(providerID, text string)
+}
+
+// slotStream isolates one provider slot's audio queue, sequence counter, Opus encoder,
+// and cloud session for a single dictation segment. Each slot transitions independently
+// from handshake buffering (!ready) to live streaming (ready) without waiting for slower providers.
+type slotStream struct {
+	gen      uint64
+	segID    uint64
+	slotIdx  int
+	provider vktypes.Provider
+
+	// sessMu guards pointer assignment/read of session & opusEnc (<10ns, never held across I/O).
+	sessMu  sync.Mutex
+	session vktypes.Session
+	opusEnc SlotOpusEncoder
+	// sendMu serializes Encode+PushFrame and Finish on this slot. Never acquired while holding Controller.mu.
+	sendMu sync.Mutex
+
+	asyncLive    bool
+	liveCh       chan readyFrame
+	liveChClosed bool
+	workerDone   chan struct{}
+
+	// Protected by Controller.mu:
+	buf     []bufferedFrame
+	ready   bool
+	closed  bool
+	nextSeq uint32
+}
+
+type readyFrame struct {
+	pcm []int16
+	seq uint32
+}
+
+func (st *slotStream) closeLiveChLocked() {
+	if st.liveCh != nil && !st.liveChClosed {
+		st.liveChClosed = true
+		close(st.liveCh)
+	}
+}
+
+type sessionSlot struct {
+	provider  vktypes.Provider
+	rowIdx    int
+	prefixRaw string
+	segRaw    string
+	segID     uint64
+	stream    *slotStream
+	done      bool
+	text      string
+	err       string
 }
 
 // Controller orchestrates hotkeys, capture, VAD auto-stop, providers, volume ducking, and output.
@@ -260,8 +318,10 @@ type Controller struct {
 	startedAt     time.Time
 	lastVoice     time.Time
 	stoppedAt     time.Time
+	lastPickEmit  time.Time
 	ducked        bool
 	gen           uint64
+	segGen        uint64
 	timeoutToken  uint64
 	jevToken      uint64
 	jevState      JevState
@@ -274,11 +334,11 @@ type Controller struct {
 	liveText    string
 	lastErr     string
 	preroll     *audio.PrerollRing
-	audioQ      *genAudioQueue
 	typer       *platform.Typer
 	pendingText string
 	frontApp    platform.FrontApp
 	sessions    []sessionSlot
+	oldStreams  []*slotStream
 	rows        []CandidateRow
 	selected    int
 	graceArm    bool
@@ -291,17 +351,8 @@ type Controller struct {
 	sleepFn     func(time.Duration)
 	sessionCt   context.Context
 	sessionCn   context.CancelFunc
-}
-
-type sessionSlot struct {
-	provider vktypes.Provider
-	session  vktypes.Session
-	opusEnc  SlotOpusEncoder
-	seqOffset uint32
-	rowIdx   int
-	done     bool
-	text     string
-	err      string
+	segCt       context.Context
+	segCn       context.CancelFunc
 }
 
 // Config groups dependencies for NewController.
@@ -395,6 +446,20 @@ func (c *Controller) UpdateSettings(s Settings) {
 	c.mu.Unlock()
 	if ducker != nil {
 		ducker.Configure(ducking, s.VolumeFraction)
+	}
+}
+
+// NotifyUserNavigation informs any active Single-mode streaming Typer that the user
+// pressed a physical cursor/field navigation key, halting destructive backspaces cleanly.
+func (c *Controller) NotifyUserNavigation() {
+	c.mu.Lock()
+	var t *platform.Typer
+	if c.mode == ModeSingle {
+		t = c.typer
+	}
+	c.mu.Unlock()
+	if t != nil {
+		t.MarkUserNavigated()
 	}
 }
 
@@ -511,13 +576,39 @@ func (c *Controller) DismissPendingCommit() {
 	}
 }
 
-// HandleHotEvent routes a hotkey event into the controller state machine.
+// Disarm stops any prewarm microphone capture quietly without incrementing generation or
+// firing UI callbacks (matches VoiceKey controller.rs disarm() on HotCancel / Alt+Tab).
+func (c *Controller) Disarm() {
+	c.mu.Lock()
+	if c.recording || c.phase != phasePrewarm {
+		c.mu.Unlock()
+		return
+	}
+	c.phase = phaseIdle
+	c.preroll.Drain()
+	capDev := c.capture
+	c.mu.Unlock()
+	if capDev != nil {
+		_ = capDev.Stop()
+	}
+}
+
+// HandleHotEvent routes a hotkey event into the controller state machine (1:1 parity with controller.rs).
 func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) error {
 	switch ev.Kind {
 	case platform.HotPress:
 		c.Prewarm(ctx)
 		return nil
+	case platform.HotCancel:
+		c.Disarm()
+		return nil
 	case platform.HotLongPress:
+		c.mu.Lock()
+		canResume := !c.recording && c.pendingText == "" && (c.typer == nil || !c.typer.Degraded()) && (c.mode == ModeSingle || (c.mode == ModePick && !c.allRowsFailedLocked()))
+		c.mu.Unlock()
+		if canResume {
+			return c.ResumeSession(ctx, false)
+		}
 		return c.StartSession(ctx, false)
 	case platform.HotRelease:
 		// Tap-to-talk sessions are stopped by silence VAD or a second Tap; releasing
@@ -533,27 +624,13 @@ func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) e
 		if c.IsRecording() {
 			return c.StopRecording(ctx)
 		}
-		if c.Mode() == ModePick {
-			// If Pick panel is open after recording finished: commit selected Final row if ready,
-			// otherwise cancel cleanly so the user never gets stuck in ErrSessionBusy.
-			rows := c.Rows()
-			sel := c.SelectedIndex()
-			if sel >= 0 && sel < len(rows) && rows[sel].State == RowFinal && rows[sel].Text != "" {
-				return c.ChooseCandidate(ctx, sel)
-			}
-			c.CancelSession()
-			return nil
-		}
-		if c.Mode() != ModeIdle {
-			c.CancelSession()
-			return nil
+		c.mu.Lock()
+		canResume := !c.recording && c.pendingText == "" && (c.typer == nil || !c.typer.Degraded()) && (c.mode == ModeSingle || (c.mode == ModePick && !c.allRowsFailedLocked()))
+		c.mu.Unlock()
+		if canResume {
+			return c.ResumeSession(ctx, true)
 		}
 		return c.StartSession(ctx, true)
-	case platform.HotCancel:
-		if !c.IsRecording() && c.Mode() == ModeIdle {
-			c.CancelSession()
-		}
-		return nil
 	case platform.HotEscape:
 		if c.Mode() != ModeIdle {
 			c.CancelSession()
@@ -568,8 +645,8 @@ func (c *Controller) HandleHotEvent(ctx context.Context, ev platform.HotEvent) e
 	}
 }
 
-// onCaptureFrame is the single unified microphone callback used across PREWARM -> STARTING -> LIVE,
-// guaranteeing strict FIFO frame ordering, atomic preroll push/drain, and per-generation queue isolation.
+// onCaptureFrame is the unified microphone callback used across PREWARM and LIVE,
+// guaranteeing strict per-slot FIFO frame ordering without blocking fast providers on slow handshakes.
 func (c *Controller) onCaptureFrame(pcm []int16, level float32) {
 	cp := make([]int16, len(pcm))
 	copy(cp, pcm)
@@ -580,16 +657,11 @@ func (c *Controller) onCaptureFrame(pcm []int16, level float32) {
 		c.preroll.Push(cp)
 		c.mu.Unlock()
 		return
-	case phaseStarting:
-		if c.audioQ != nil {
-			c.audioQ.handshakeBuf = append(c.audioQ.handshakeBuf, bufferedFrame{pcm: cp, level: level})
-		}
-		c.mu.Unlock()
-		return
 	case phaseLive:
 		gen := c.gen
+		segID := c.segGen
 		c.mu.Unlock()
-		c.dispatchLiveFrame(gen, cp, level)
+		c.dispatchLiveFrame(gen, segID, cp, level)
 		return
 	default:
 		c.mu.Unlock()
@@ -597,10 +669,15 @@ func (c *Controller) onCaptureFrame(pcm []int16, level float32) {
 	}
 }
 
-// Prewarm starts buffering microphone audio into the 1s preroll ring and prewarms active providers.
+// Prewarm starts buffering microphone audio into the 1s preroll ring and prewarms active providers
+// (works both in ModeIdle and when armed for multi-segment ResumeSession in ModePick/ModeSingle).
 func (c *Controller) Prewarm(ctx context.Context) {
 	c.mu.Lock()
-	if c.recording || c.mode != ModeIdle || c.phase != phaseIdle || c.pendingText != "" {
+	if c.recording || (c.phase != phaseIdle && c.phase != phaseStopping) || c.pendingText != "" {
+		c.mu.Unlock()
+		return
+	}
+	if c.mode != ModeIdle && c.mode != ModeSingle && c.mode != ModePick {
 		c.mu.Unlock()
 		return
 	}
@@ -653,6 +730,22 @@ func (c *Controller) StartSession(ctx context.Context, autoStop bool) error {
 	return c.startLocked(ctx, mode, targets, autoStop)
 }
 
+// ResumeSession opens a new dictation segment while ModePick or waiting ModeSingle is open,
+// appending the new segment's live partial and final transcripts onto the existing rows/text
+// (1:1 parity with VoiceKey controller.rs::resume).
+func (c *Controller) ResumeSession(ctx context.Context, autoStop bool) error {
+	c.mu.Lock()
+	if c.pendingText != "" {
+		c.mu.Unlock()
+		return ErrPendingConfirmation
+	}
+	if c.recording || (c.mode != ModePick && c.mode != ModeSingle) || len(c.sessions) == 0 {
+		c.mu.Unlock()
+		return ErrSessionBusy
+	}
+	return c.resumeLocked(ctx, autoStop)
+}
+
 func (c *Controller) allRowsFailedLocked() bool {
 	if len(c.rows) == 0 {
 		return true
@@ -665,6 +758,74 @@ func (c *Controller) allRowsFailedLocked() bool {
 	return true
 }
 
+func (c *Controller) collectStreamsLocked() []*slotStream {
+	var list []*slotStream
+	if len(c.oldStreams) > 0 {
+		list = append(list, c.oldStreams...)
+		c.oldStreams = nil
+	}
+	for i := range c.sessions {
+		if c.sessions[i].stream != nil {
+			c.sessions[i].stream.closed = true
+			c.sessions[i].stream.ready = false
+			c.sessions[i].stream.buf = nil
+			c.sessions[i].stream.closeLiveChLocked()
+			list = append(list, c.sessions[i].stream)
+			c.sessions[i].stream = nil
+		}
+	}
+	return list
+}
+
+func (st *slotStream) setSessionAndEncoder(sess vktypes.Session, enc SlotOpusEncoder) {
+	st.sessMu.Lock()
+	st.session = sess
+	st.opusEnc = enc
+	st.sessMu.Unlock()
+}
+
+func (st *slotStream) getSession() vktypes.Session {
+	st.sessMu.Lock()
+	s := st.session
+	st.sessMu.Unlock()
+	return s
+}
+
+func (st *slotStream) getSessionAndEncoder() (vktypes.Session, SlotOpusEncoder) {
+	st.sessMu.Lock()
+	s, e := st.session, st.opusEnc
+	st.sessMu.Unlock()
+	return s, e
+}
+
+func (st *slotStream) takeSessionAndEncoder() (vktypes.Session, SlotOpusEncoder) {
+	st.sessMu.Lock()
+	s, e := st.session, st.opusEnc
+	st.session = nil
+	st.opusEnc = nil
+	st.sessMu.Unlock()
+	return s, e
+}
+
+func (c *Controller) cleanupStreams(streams []*slotStream, cancelSess bool) {
+	for _, st := range streams {
+		if st == nil {
+			continue
+		}
+		sess, enc := st.takeSessionAndEncoder()
+		if cancelSess && sess != nil {
+			_ = sess.Cancel()
+		}
+		if enc != nil {
+			go func(slotSt *slotStream, e SlotOpusEncoder) {
+				slotSt.sendMu.Lock()
+				slotSt.sendMu.Unlock()
+				_ = e.Close(context.Background())
+			}(st, enc)
+		}
+	}
+}
+
 func (c *Controller) resetToIdleLocked() {
 	c.cancelTimersLocked()
 	c.mode = ModeIdle
@@ -672,7 +833,10 @@ func (c *Controller) resetToIdleLocked() {
 	c.recording = false
 	c.stopPending = false
 	c.choosePending = false
-	c.audioQ = nil
+	if c.segCn != nil {
+		c.segCn()
+		c.segCn = nil
+	}
 	if c.sessionCn != nil {
 		c.sessionCn()
 		c.sessionCn = nil
@@ -713,7 +877,6 @@ func (c *Controller) selectProvidersLocked(all bool) []vktypes.Provider {
 	if all {
 		out := make([]vktypes.Provider, 0, len(c.providerOrd))
 		for _, id := range c.providerOrd {
-			// Skip synthetic group/* wrappers in Compare so individual engines are benchmarked cleanly.
 			if strings.HasPrefix(id, "group/") {
 				continue
 			}
@@ -758,24 +921,27 @@ func (c *Controller) selectProvidersLocked(all bool) []vktypes.Provider {
 	return nil
 }
 
-func (c *Controller) closeSlotEncoders(slots []sessionSlot) {
-	for i := range slots {
-		if slots[i].opusEnc != nil {
-			_ = slots[i].opusEnc.Close(context.Background())
-			slots[i].opusEnc = nil
-		}
+func makeBufferedPreroll(prerollFrames [][]int16) []bufferedFrame {
+	if len(prerollFrames) == 0 {
+		return nil
 	}
+	out := make([]bufferedFrame, len(prerollFrames))
+	for i, pf := range prerollFrames {
+		lvl, _ := audio.ComputeLevelDBFS(pf)
+		out[i] = bufferedFrame{pcm: pf, level: lvl}
+	}
+	return out
 }
 
 func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktypes.Provider, autoStop bool) error {
 	c.cancelTimersLocked()
-	prevSlots := c.sessions
+	prevStreams := c.collectStreamsLocked()
 	c.sessions = nil
 
 	c.gen++
 	gen := c.gen
-	q := &genAudioQueue{gen: gen}
-	c.audioQ = q
+	c.segGen++
+	segID := c.segGen
 
 	c.jevToken++
 	c.jevState = JevIdle
@@ -784,17 +950,19 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	c.choosePending = false
 	c.graceArm = false
 	c.graceTok++
+	c.timeoutToken++
 	c.chimeGen.Add(1)
 
 	now := c.nowFn()
 	c.mode = mode
-	c.phase = phaseStarting
+	c.phase = phaseLive
 	c.recording = true
 	c.stopPending = false
 	c.autoStop = autoStop
 	c.heardVoice = false
 	c.startedAt = now
 	c.lastVoice = now
+	c.lastPickEmit = time.Time{}
 	c.lastLevel = 0
 	c.liveText = ""
 	c.lastErr = ""
@@ -802,7 +970,7 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	c.rows = make([]CandidateRow, len(targets))
 	c.sessions = make([]sessionSlot, len(targets))
 
-	prerollFrames := c.preroll.Drain()
+	initBuf := makeBufferedPreroll(c.preroll.Drain())
 
 	if c.backend != nil {
 		c.frontApp = c.backend.FrontApplication()
@@ -821,12 +989,11 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	c.sessionCt = sessCtx
 	c.sessionCn = sessCancel
+	segCtx, segCancel := context.WithCancel(sessCtx)
+	c.segCt = segCtx
+	c.segCn = segCancel
 
-	type pendingStart struct {
-		idx  int
-		prov vktypes.Provider
-	}
-	pending := make([]pendingStart, len(targets))
+	streams := make([]*slotStream, len(targets))
 	lastPick := c.settings.LastPick
 	for i, p := range targets {
 		m := p.Manifest()
@@ -835,43 +1002,210 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 			Name:       m.Name,
 			State:      RowListen,
 		}
+		st := &slotStream{
+			gen:       gen,
+			segID:     segID,
+			slotIdx:   i,
+			provider:  p,
+			buf:       slices.Clone(initBuf),
+			asyncLive: len(targets) > 1,
+		}
+		if st.asyncLive {
+			st.liveCh = make(chan readyFrame, 256)
+			st.workerDone = make(chan struct{})
+		}
+		streams[i] = st
 		c.sessions[i] = sessionSlot{
 			provider: p,
 			rowIdx:   i,
+			segID:    segID,
+			stream:   st,
 		}
 		if mode == ModePick && lastPick != "" && m.ID == lastPick {
 			c.selected = i
 			c.userPicked = true
 		}
-		pending[i] = pendingStart{idx: i, prov: p}
 	}
 
 	onChime := c.callbacks.OnChime
 	capture := c.capture
 	opusFactory := c.newOpusEncoder
-	framePace := c.settings.FramePace
 	c.mu.Unlock()
 
-	if len(prevSlots) > 0 {
-		go c.closeSlotEncoders(prevSlots)
+	if len(prevStreams) > 0 {
+		go c.cleanupStreams(prevStreams, true)
 	}
 
+	return c.launchSegmentStreams(gen, segID, mode, segCtx, capture, opusFactory, onChime, streams, false)
+}
+
+func (c *Controller) resumeLocked(ctx context.Context, autoStop bool) error {
+	c.cancelTimersLocked()
+	gen := c.gen
+	c.segGen++
+	segID := c.segGen
+	mode := c.mode
+
+	c.timeoutToken++
+	c.jevToken++
+	c.jevState = JevIdle
+	c.manualPicked = false
+	c.choosePending = false
+	c.graceArm = false
+	c.graceTok++
+	c.chimeGen.Add(1)
+
+	now := c.nowFn()
+	c.phase = phaseLive
+	c.recording = true
+	c.stopPending = false
+	c.autoStop = autoStop
+	c.heardVoice = false
+	c.startedAt = now
+	c.lastVoice = now
+	c.lastPickEmit = time.Time{}
+	c.lastLevel = 0
+	c.lastErr = ""
+
+	if c.segCn != nil {
+		c.segCn()
+		c.segCn = nil
+	}
+	parentCtx := c.sessionCt
+	if parentCtx == nil || parentCtx.Err() != nil {
+		sessCtx, sessCancel := context.WithCancel(ctx)
+		c.sessionCt = sessCtx
+		c.sessionCn = sessCancel
+		parentCtx = sessCtx
+	}
+	segCtx, segCancel := context.WithCancel(parentCtx)
+	c.segCt = segCtx
+	c.segCn = segCancel
+
+	if c.settings.VolumeDuckEnabled && c.ducker != nil {
+		c.ducked = true
+		c.ducker.Configure(true, c.settings.VolumeFraction)
+	}
+
+	initBuf := makeBufferedPreroll(c.preroll.Drain())
+
+	var prevSegStreams []*slotStream
+	var streams []*slotStream
+	for i := range c.sessions {
+		if c.rows[i].State == RowSkip {
+			continue
+		}
+		// Seal previous segment's text into prefixRaw; in ModeSingle with StreamTyping, align exact prefix
+		// with typer.Typed() so StripPunctuation / AddTrailingSpace never triggers backspace thrashing!
+		combined := c.sessions[i].prefixRaw + c.sessions[i].segRaw
+		if mode == ModeSingle && i == 0 && c.typer != nil && c.typer.Typed() != "" {
+			combined = c.typer.Typed()
+		} else if c.sessions[i].done && c.sessions[i].text != "" {
+			combined = c.sessions[i].text
+		} else if combined == "" && c.sessions[i].text != "" {
+			combined = c.sessions[i].text
+		}
+		c.sessions[i].prefixRaw = combined
+		c.sessions[i].segRaw = ""
+		c.sessions[i].text = combined
+		c.sessions[i].err = ""
+		c.sessions[i].done = false
+		c.sessions[i].segID = segID
+		if c.sessions[i].stream != nil {
+			c.sessions[i].stream.closed = true
+			c.sessions[i].stream.ready = false
+			c.sessions[i].stream.buf = nil
+			c.sessions[i].stream.closeLiveChLocked()
+			prevSegStreams = append(prevSegStreams, c.sessions[i].stream)
+		}
+		st := &slotStream{
+			gen:       gen,
+			segID:     segID,
+			slotIdx:   i,
+			provider:  c.sessions[i].provider,
+			buf:       slices.Clone(initBuf),
+			asyncLive: len(c.sessions) > 1,
+		}
+		if st.asyncLive {
+			st.liveCh = make(chan readyFrame, 256)
+			st.workerDone = make(chan struct{})
+		}
+		c.sessions[i].stream = st
+		streams = append(streams, st)
+
+		c.rows[i].State = RowListen
+		c.rows[i].Text = combined
+		c.rows[i].Err = ""
+	}
+	if mode == ModeSingle && len(c.sessions) > 0 {
+		c.liveText = c.sessions[0].text
+	}
+
+	onChime := c.callbacks.OnChime
+	capture := c.capture
+	opusFactory := c.newOpusEncoder
+	curHudText := c.liveText
+	if c.settings.LiveTextDisabled {
+		curHudText = ""
+	}
+	c.mu.Unlock()
+
+	if len(prevSegStreams) > 0 {
+		go c.cleanupStreams(prevSegStreams, true)
+	}
+	if mode == ModeSingle && curHudText != "" {
+		c.emitHud(0, curHudText, "")
+	}
+	return c.launchSegmentStreams(gen, segID, mode, segCtx, capture, opusFactory, onChime, streams, true)
+}
+
+func (c *Controller) launchSegmentStreams(
+	gen, segID uint64,
+	mode Mode,
+	segCtx context.Context,
+	capture audio.Capture,
+	opusFactory OpusEncoderFactory,
+	onChime func(audio.SoundEvent),
+	streams []*slotStream,
+	isResume bool,
+) error {
 	// Open microphone capture FIRST and surface hardware/permission errors immediately!
 	if capture != nil {
 		c.mu.Lock()
-		canOpenCap := c.gen == gen && !c.stopPending && c.phase == phaseStarting
+		canOpenCap := c.gen == gen && c.segGen == segID && !c.stopPending && c.recording
 		c.mu.Unlock()
 		if canOpenCap {
-			if capErr := capture.Start(sessCtx, c.onCaptureFrame); capErr != nil {
+			if capErr := capture.Start(segCtx, c.onCaptureFrame); capErr != nil {
 				c.mu.Lock()
-				if c.gen == gen {
+				if c.gen == gen && c.segGen == segID {
 					errMsg := "无法打开麦克风: " + capErr.Error()
 					c.lastErr = errMsg
+					if isResume {
+						c.recording = false
+						c.phase = phaseIdle
+						for i := range c.rows {
+							if c.rows[i].State == RowListen {
+								if c.rows[i].Text != "" {
+									c.rows[i].State = RowFinal
+								} else {
+									c.rows[i].State = RowError
+									c.rows[i].Err = errMsg
+								}
+							}
+						}
+						c.mu.Unlock()
+						c.emitPick()
+						return capErr
+					}
 					ducked := c.ducked
 					ducker := c.ducker
 					c.ducked = false
+					dead := c.collectStreamsLocked()
 					c.resetToIdleLocked()
 					c.mu.Unlock()
+					if len(dead) > 0 {
+						go c.cleanupStreams(dead, true)
+					}
 					if ducked && ducker != nil {
 						ducker.SetActive(false)
 					}
@@ -883,7 +1217,7 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 				return capErr
 			}
 			c.mu.Lock()
-			mustStopCap := c.gen != gen || c.stopPending
+			mustStopCap := c.gen != gen || c.segGen != segID || c.stopPending
 			c.mu.Unlock()
 			if mustStopCap {
 				_ = capture.Stop()
@@ -895,223 +1229,200 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 		onChime(audio.SoundStart)
 	}
 	if mode == ModeSingle {
-		c.emitHud(0, "", "")
+		c.mu.Lock()
+		txt := c.liveText
+		if c.settings.LiveTextDisabled {
+			txt = ""
+		}
+		c.mu.Unlock()
+		c.emitHud(0, txt, "")
 	} else {
-		// Hide any leftover HUD toast before showing Pick or Compare
 		c.emitHudExplicit(0, "", "", false)
 	}
 	c.emitPick()
 	c.emitCompare()
 
-	// Dial all target providers CONCURRENTLY so multi-channel Pick/Compare never stalls serially.
-	type dialResult struct {
-		slotIdx int
-		sess    vktypes.Session
-		opusEnc SlotOpusEncoder
-		err     error
+	// Dial and transition EACH provider slot independently to live streaming!
+	// A prewarmed/fast provider immediately flushes its LeadSilenceMS + preroll + handshake buffer
+	// and starts streaming live 20ms frames & partial transcripts without waiting for slower providers.
+	zeroPCM := make([]int16, audio.FrameSamples)
+	var dialWG sync.WaitGroup
+	for _, st := range streams {
+		dialWG.Add(1)
+		go func(slotSt *slotStream) {
+			defer dialWG.Done()
+			c.dialAndFlushSlot(segCtx, gen, segID, slotSt, opusFactory, zeroPCM)
+		}(st)
 	}
-	results := make([]dialResult, len(pending))
-	var wg sync.WaitGroup
-	for i, item := range pending {
-		wg.Add(1)
-		go func(outIdx int, it pendingStart) {
-			defer wg.Done()
-			var slotEnc SlotOpusEncoder
-			spec := it.prov.Manifest().Audio
-			if spec.Codec == vktypes.CodecOpus && opusFactory != nil {
-				enc, encErr := opusFactory(sessCtx, spec)
-				if encErr != nil {
-					results[outIdx] = dialResult{slotIdx: it.idx, err: fmt.Errorf("opus init: %w", encErr)}
-					return
-				}
-				slotEnc = enc
-			}
-			sessID := fmt.Sprintf("vk-%d-%d", gen, it.idx)
-			sess, err := it.prov.StartSession(sessCtx, sessID, func(ev vktypes.TranscriptEvent) {
-				c.handleTranscriptEvent(gen, it.idx, ev)
-			})
-			if err != nil && slotEnc != nil {
-				_ = slotEnc.Close(context.Background())
-				slotEnc = nil
-			}
-			results[outIdx] = dialResult{slotIdx: it.idx, sess: sess, opusEnc: slotEnc, err: err}
-		}(i, item)
-	}
-	wg.Wait()
+	dialWG.Wait()
+	return nil
+}
 
-	var failedSlots []int
+func (c *Controller) dialAndFlushSlot(
+	segCtx context.Context,
+	gen, segID uint64,
+	st *slotStream,
+	opusFactory OpusEncoderFactory,
+	zeroPCM []int16,
+) {
+	spawnedWorker := false
+	defer func() {
+		if !spawnedWorker && st.workerDone != nil {
+			c.mu.Lock()
+			st.closeLiveChLocked()
+			c.mu.Unlock()
+			select {
+			case <-st.workerDone:
+			default:
+				close(st.workerDone)
+			}
+		}
+	}()
+	var slotEnc SlotOpusEncoder
+	spec := st.provider.Manifest().Audio
+	if spec.Codec == vktypes.CodecOpus && opusFactory != nil {
+		enc, encErr := opusFactory(segCtx, spec)
+		if encErr != nil {
+			c.failSlotDial(gen, segID, st, fmt.Errorf("opus init: %w", encErr))
+			return
+		}
+		slotEnc = enc
+	}
+
+	sessID := fmt.Sprintf("vk-%d-%d-%d", gen, segID, st.slotIdx)
+	sess, err := st.provider.StartSession(segCtx, sessID, func(ev vktypes.TranscriptEvent) {
+		c.handleTranscriptEvent(gen, segID, st.slotIdx, ev)
+	})
+	if err != nil {
+		if slotEnc != nil {
+			_ = slotEnc.Close(context.Background())
+		}
+		c.failSlotDial(gen, segID, st, err)
+		return
+	}
+
 	c.mu.Lock()
-	if c.gen != gen {
-		q.handshakeBuf = nil
+	if c.gen != gen || c.segGen != segID || st.closed {
+		st.buf = nil
+		st.closed = true
 		c.mu.Unlock()
-		for _, r := range results {
-			if r.sess != nil {
-				_ = r.sess.Cancel()
-			}
-			if r.opusEnc != nil {
-				_ = r.opusEnc.Close(context.Background())
-			}
+		_ = sess.Cancel()
+		if slotEnc != nil {
+			_ = slotEnc.Close(context.Background())
 		}
-		return nil
+		return
 	}
-	for _, r := range results {
-		if r.err != nil {
-			c.rows[r.slotIdx].State = RowError
-			c.rows[r.slotIdx].Err = r.err.Error()
-			c.sessions[r.slotIdx].done = true
-			c.sessions[r.slotIdx].err = r.err.Error()
-			c.lastErr = r.err.Error()
-			failedSlots = append(failedSlots, r.slotIdx)
-			continue
-		}
-		c.sessions[r.slotIdx].session = r.sess
-		c.sessions[r.slotIdx].opusEnc = r.opusEnc
-	}
+	st.setSessionAndEncoder(sess, slotEnc)
 	c.mu.Unlock()
 
-	if len(failedSlots) > 0 {
-		c.onRowUpdated(gen)
+	// Burst per-provider LeadSilenceMS (0ms artificial sleep -> zero dead startup latency!).
+	leadFrames := spec.LeadSilenceMS / 20
+	var curSeq uint32
+	for lfIdx := 0; lfIdx < leadFrames; lfIdx++ {
+		c.mu.Lock()
+		aborted := c.gen != gen || c.segGen != segID || st.closed
+		c.mu.Unlock()
+		if aborted {
+			return
+		}
+		curSeq++
+		if !c.sendPCMToStream(segCtx, gen, segID, st, zeroPCM, curSeq) {
+			return
+		}
 	}
 
-	// Prepend per-provider LeadSilenceMS (200ms = 10 zero frames on real cloud ASRs; 0 when LeadSilenceMS == 0)
-	// before flushing prerollFrames + q.handshakeBuf in strict FIFO order.
-	zeroPCM := make([]int16, audio.FrameSamples)
-	c.mu.Lock()
-	if c.gen == gen {
-		slotsSnap := make([]sessionSlot, len(c.sessions))
-		copy(slotsSnap, c.sessions)
-		c.mu.Unlock()
-
-		maxLead := 0
-		for i := range slotsSnap {
-			if slotsSnap[i].session != nil && !slotsSnap[i].done {
-				lf := slotsSnap[i].provider.Manifest().Audio.LeadSilenceMS / 20
-				if lf > maxLead {
-					maxLead = lf
-				}
-			}
-		}
-		for lfIdx := 0; lfIdx < maxLead; lfIdx++ {
-			c.mu.Lock()
-			if c.gen != gen {
-				c.mu.Unlock()
-				return nil
-			}
-			c.mu.Unlock()
-			for i := range slotsSnap {
-				if slotsSnap[i].session == nil || slotsSnap[i].done {
-					continue
-				}
-				needLead := slotsSnap[i].provider.Manifest().Audio.LeadSilenceMS / 20
-				if lfIdx < needLead {
-					seq := uint32(lfIdx + 1)
-					if !c.sendPCMToSlot(sessCtx, gen, i, &slotsSnap[i], zeroPCM, seq) {
-						slotsSnap[i].done = true
-					} else {
-						c.mu.Lock()
-						if c.gen == gen && i < len(c.sessions) {
-							c.sessions[i].seqOffset = seq
-						}
-						c.mu.Unlock()
-					}
-				}
-			}
-			if framePace > 0 && lfIdx+1 < maxLead {
-				pace := framePace
-				if pace > 3*time.Millisecond {
-					pace = 3 * time.Millisecond
-				}
-				time.Sleep(pace)
-			}
-		}
-	} else {
-		c.mu.Unlock()
-		return nil
-	}
-
-	// Flush preroll frames followed by this generation's q.handshakeBuf in strict FIFO order
-	// before flipping phaseStarting -> phaseLive. Never touch c.audioQ if superseded!
-	firstPass := true
+	// Drain this slot's preroll + handshake buffer in strict FIFO order, then flip st.ready = true
+	// atomically under c.mu so subsequent 20ms live frames stream directly with zero gap or reorder!
 	for {
 		c.mu.Lock()
-		if c.gen != gen || c.audioQ != q {
-			q.handshakeBuf = nil
+		if c.gen != gen || c.segGen != segID || st.closed {
+			st.buf = nil
+			st.closed = true
 			c.mu.Unlock()
-			return nil
+			return
 		}
-		var batch []bufferedFrame
-		if firstPass && len(prerollFrames) > 0 {
-			batch = make([]bufferedFrame, 0, len(prerollFrames)+len(q.handshakeBuf))
-			for _, pf := range prerollFrames {
-				lvl, _ := audio.ComputeLevelDBFS(pf)
-				batch = append(batch, bufferedFrame{pcm: pf, level: lvl})
-			}
-		}
-		firstPass = false
-		if len(q.handshakeBuf) > 0 {
-			batch = append(batch, q.handshakeBuf...)
-			q.handshakeBuf = nil
-		}
-		if len(batch) == 0 {
+		if len(st.buf) == 0 {
+			st.nextSeq = curSeq
 			if c.stopPending {
-				c.phase = phaseStopping
-				slots := make([]sessionSlot, len(c.sessions))
-				copy(slots, c.sessions)
+				st.closed = true
+				st.closeLiveChLocked()
 				c.mu.Unlock()
-				if capture != nil {
-					_ = capture.Stop()
+				finCtx, finCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				st.sendMu.Lock()
+				s := st.getSession()
+				if s != nil {
+					_ = s.Finish(finCtx)
 				}
-				for i := range slots {
-					if slots[i].session != nil && !slots[i].done {
-						_ = slots[i].session.Finish(context.Background())
-					}
-				}
-				c.emitPick()
-				c.emitCompare()
-				return nil
+				st.sendMu.Unlock()
+				finCancel()
+				return
 			}
-			c.phase = phaseLive
+			st.ready = true
+			async := st.asyncLive
 			c.mu.Unlock()
-			return nil
+			if async {
+				spawnedWorker = true
+				go func() {
+					defer close(st.workerDone)
+					for rf := range st.liveCh {
+						if !c.sendPCMToStream(segCtx, gen, segID, st, rf.pcm, rf.seq) {
+							return
+						}
+					}
+				}()
+			}
+			return
 		}
-		slots := make([]sessionSlot, len(c.sessions))
-		copy(slots, c.sessions)
-		startSeq := q.seq
-		q.seq += uint32(len(batch))
+		batch := st.buf
+		st.buf = nil
 		c.mu.Unlock()
 
-		for idx, bf := range batch {
-			baseSeq := startSeq + uint32(idx+1)
+		for _, bf := range batch {
 			if audio.IsSpeech(bf.level) {
 				c.mu.Lock()
-				if c.gen == gen {
+				if c.gen == gen && c.segGen == segID {
 					c.heardVoice = true
 					c.lastVoice = c.nowFn()
 				}
 				c.mu.Unlock()
 			}
-			for i := range slots {
-				if slots[i].session != nil && !slots[i].done {
-					seq := slots[i].seqOffset + baseSeq
-					if !c.sendPCMToSlot(sessCtx, gen, i, &slots[i], bf.pcm, seq) {
-						slots[i].done = true
-					}
-				}
-			}
-			if framePace > 0 && idx+1 < len(batch) {
-				pace := framePace
-				if pace > 3*time.Millisecond {
-					pace = 3 * time.Millisecond
-				}
-				time.Sleep(pace)
+			curSeq++
+			if !c.sendPCMToStream(segCtx, gen, segID, st, bf.pcm, curSeq) {
+				return
 			}
 		}
 	}
 }
 
-func (c *Controller) dispatchLiveFrame(gen uint64, pcm []int16, level float32) {
+func (c *Controller) failSlotDial(gen, segID uint64, st *slotStream, err error) {
 	c.mu.Lock()
-	if c.gen != gen || !c.recording || c.phase != phaseLive || c.audioQ == nil || c.audioQ.gen != gen {
+	if c.gen != gen || c.segGen != segID || st.slotIdx >= len(c.sessions) {
+		st.buf = nil
+		st.closed = true
+		c.mu.Unlock()
+		return
+	}
+	st.buf = nil
+	st.closed = true
+	st.ready = false
+	slot := &c.sessions[st.slotIdx]
+	slot.done = true
+	slot.err = err.Error()
+	c.rows[slot.rowIdx].State = RowError
+	c.rows[slot.rowIdx].Err = slot.err
+	c.lastErr = slot.err
+	c.mu.Unlock()
+	c.onRowUpdated(gen)
+}
+
+type readyDispatch struct {
+	st  *slotStream
+	seq uint32
+}
+
+func (c *Controller) dispatchLiveFrame(gen, segID uint64, pcm []int16, level float32) {
+	c.mu.Lock()
+	if c.gen != gen || c.segGen != segID || !c.recording || c.phase != phaseLive {
 		c.mu.Unlock()
 		return
 	}
@@ -1121,16 +1432,39 @@ func (c *Controller) dispatchLiveFrame(gen uint64, pcm []int16, level float32) {
 		c.heardVoice = true
 		c.lastVoice = now
 	}
-	c.audioQ.seq++
-	baseSeq := c.audioQ.seq
-	ctx := c.sessionCt
+	ctx := c.segCt
 	mode := c.mode
 	curText := c.liveText
 	if c.settings.LiveTextDisabled {
 		curText = ""
 	}
-	slots := make([]sessionSlot, len(c.sessions))
-	copy(slots, c.sessions)
+
+	var readyList []readyDispatch
+	for i := range c.sessions {
+		st := c.sessions[i].stream
+		if st == nil || st.closed || c.sessions[i].done {
+			continue
+		}
+		if !st.ready {
+			st.buf = append(st.buf, bufferedFrame{pcm: pcm, level: level})
+			continue
+		}
+		st.nextSeq++
+		if st.asyncLive && !st.liveChClosed {
+			select {
+			case st.liveCh <- readyFrame{pcm: pcm, seq: st.nextSeq}:
+			default:
+			}
+		} else if !st.asyncLive {
+			readyList = append(readyList, readyDispatch{st: st, seq: st.nextSeq})
+		}
+	}
+
+	emitPickLevel := false
+	if mode == ModePick && (c.lastPickEmit.IsZero() || now.Sub(c.lastPickEmit) >= PickLevelEmitInterval) {
+		c.lastPickEmit = now
+		emitPickLevel = true
+	}
 
 	shouldAutoStop := false
 	if c.autoStop && !c.settings.SilenceStopDisabled {
@@ -1142,13 +1476,15 @@ func (c *Controller) dispatchLiveFrame(gen uint64, pcm []int16, level float32) {
 	}
 	c.mu.Unlock()
 
-	for i := range slots {
-		if slots[i].session != nil && !slots[i].done {
-			c.sendPCMToSlot(ctx, gen, i, &slots[i], pcm, slots[i].seqOffset+baseSeq)
-		}
-	}
+	// Emit UI waveform level IMMEDIATELY before any provider PushFrame I/O!
 	if mode == ModeSingle {
 		c.emitHud(level, curText, "")
+	} else if emitPickLevel {
+		c.emitPick()
+	}
+
+	for _, item := range readyList {
+		c.sendPCMToStream(ctx, gen, segID, item.st, pcm, item.seq)
 	}
 
 	if shouldAutoStop {
@@ -1156,8 +1492,8 @@ func (c *Controller) dispatchLiveFrame(gen uint64, pcm []int16, level float32) {
 	}
 }
 
-func (c *Controller) sendPCMToSlot(ctx context.Context, gen uint64, slotIdx int, slot *sessionSlot, pcm []int16, seq uint32) bool {
-	spec := slot.provider.Manifest().Audio
+func (c *Controller) sendPCMToStream(ctx context.Context, gen, segID uint64, st *slotStream, pcm []int16, seq uint32) bool {
+	spec := st.provider.Manifest().Audio
 	pcmCopy := make([]int16, len(pcm))
 	copy(pcmCopy, pcm)
 
@@ -1165,55 +1501,74 @@ func (c *Controller) sendPCMToSlot(ctx context.Context, gen uint64, slotIdx int,
 		Seq:   seq,
 		PCM16: pcmCopy,
 	}
+
+	st.sendMu.Lock()
+	sess, enc := st.getSessionAndEncoder()
+	if sess == nil {
+		st.sendMu.Unlock()
+		return false
+	}
+
+	var sendErr error
 	if spec.Codec == vktypes.CodecOpus {
-		if slot.opusEnc != nil {
-			data, finalRange, err := slot.opusEnc.Encode(ctx, pcmCopy)
+		if enc != nil {
+			data, finalRange, err := enc.Encode(ctx, pcmCopy)
 			if err != nil {
-				c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, fmt.Errorf("opus encode: %w", err))
-				return false
+				sendErr = fmt.Errorf("opus encode: %w", err)
+			} else {
+				frame.RawBytes = data
+				frame.FinalRange = finalRange
 			}
-			frame.RawBytes = data
-			frame.FinalRange = finalRange
 		} else if c.opusEncode != nil {
 			data, finalRange, err := c.opusEncode(ctx, spec, pcmCopy)
 			if err != nil {
-				c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, fmt.Errorf("opus encode: %w", err))
-				return false
+				sendErr = fmt.Errorf("opus encode: %w", err)
+			} else {
+				frame.RawBytes = data
+				frame.FinalRange = finalRange
 			}
-			frame.RawBytes = data
-			frame.FinalRange = finalRange
 		} else {
-			c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, errors.New("opus encoder unavailable"))
-			return false
+			sendErr = errors.New("opus encoder unavailable")
 		}
 	} else {
 		frame.RawBytes = pcm16ToBytes(pcmCopy)
 	}
 
-	if err := slot.session.PushFrame(ctx, frame); err != nil {
-		c.failProviderSlot(gen, slotIdx, slot.provider.Manifest().ID, err)
+	if sendErr == nil {
+		sendErr = sess.PushFrame(ctx, frame)
+	}
+	st.sendMu.Unlock()
+
+	if sendErr != nil {
+		c.failProviderSlot(gen, segID, st, sendErr)
 		return false
 	}
 	return true
 }
 
-func (c *Controller) failProviderSlot(gen uint64, slotIdx int, providerID string, err error) {
+func (c *Controller) failProviderSlot(gen, segID uint64, st *slotStream, err error) {
 	c.mu.Lock()
-	if c.gen != gen || slotIdx < 0 || slotIdx >= len(c.sessions) {
+	if c.gen != gen || c.segGen != segID || st.slotIdx < 0 || st.slotIdx >= len(c.sessions) {
+		st.closed = true
+		st.ready = false
+		st.buf = nil
 		c.mu.Unlock()
 		return
 	}
-	if c.sessions[slotIdx].done {
+	st.closed = true
+	st.ready = false
+	st.buf = nil
+	if c.sessions[st.slotIdx].done {
 		c.mu.Unlock()
 		return
 	}
-	sess := c.sessions[slotIdx].session
 	c.mu.Unlock()
-	if sess != nil {
+
+	if sess := st.getSession(); sess != nil {
 		_ = sess.Cancel()
 	}
-	c.handleTranscriptEvent(gen, slotIdx, vktypes.TranscriptEvent{
-		ProviderID: providerID,
+	c.handleTranscriptEvent(gen, segID, st.slotIdx, vktypes.TranscriptEvent{
+		ProviderID: st.provider.Manifest().ID,
 		Type:       vktypes.EventError,
 		Message:    err.Error(),
 	})
@@ -1227,7 +1582,7 @@ func pcm16ToBytes(pcm []int16) []byte {
 	return buf
 }
 
-// StopRecording ends capture, restores volume, finishes provider sessions, and
+// StopRecording ends capture, restores volume, finishes active provider sessions, and
 // arms the 15s post-stop hard recognition timeout.
 func (c *Controller) StopRecording(ctx context.Context) error {
 	c.mu.Lock()
@@ -1235,12 +1590,10 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 		c.mu.Unlock()
 		return nil
 	}
-	wasStarting := c.phase == phaseStarting
 	c.recording = false
 	c.stopPending = true
-	if !wasStarting {
-		c.phase = phaseStopping
-	}
+	c.phase = phaseStopping
+	c.lastLevel = 0
 	c.stoppedAt = c.nowFn()
 	gen := c.gen
 	mode := c.mode
@@ -1254,8 +1607,17 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	ducked := c.ducked
 	ducker := c.ducker
 	capture := c.capture
-	slots := make([]sessionSlot, len(c.sessions))
-	copy(slots, c.sessions)
+
+	var readyStreams []*slotStream
+	for i := range c.sessions {
+		st := c.sessions[i].stream
+		if st != nil && st.ready && !st.closed && !c.sessions[i].done {
+			st.ready = false
+			st.closed = true
+			st.closeLiveChLocked()
+			readyStreams = append(readyStreams, st)
+		}
+	}
 
 	for i := range c.rows {
 		if c.rows[i].State == RowListen {
@@ -1278,12 +1640,19 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	if mode == ModeSingle {
 		c.emitHud(0, curText, "")
 	}
-	if !wasStarting {
-		for i := range slots {
-			if slots[i].session != nil && !slots[i].done {
-				_ = slots[i].session.Finish(ctx)
+	for _, st := range readyStreams {
+		if st.workerDone != nil {
+			select {
+			case <-st.workerDone:
+			case <-ctx.Done():
 			}
 		}
+		st.sendMu.Lock()
+		s := st.getSession()
+		if s != nil {
+			_ = s.Finish(ctx)
+		}
+		st.sendMu.Unlock()
 	}
 	c.emitPick()
 	c.emitCompare()
@@ -1327,14 +1696,14 @@ func pasteOrTypeText(ctx context.Context, backend platform.Backend, text string)
 	return nil
 }
 
-func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.TranscriptEvent) {
+func (c *Controller) handleTranscriptEvent(gen, segID uint64, slotIdx int, ev vktypes.TranscriptEvent) {
 	c.mu.Lock()
 	if c.gen != gen || slotIdx >= len(c.sessions) {
 		c.mu.Unlock()
 		return
 	}
 	slot := &c.sessions[slotIdx]
-	if slot.done {
+	if slot.done || slot.segID != segID {
 		c.mu.Unlock()
 		return
 	}
@@ -1345,13 +1714,26 @@ func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.T
 		if msg == "" {
 			msg = string(ev.Type)
 		}
-		slot.err = msg
 		slot.done = true
-		row.State = RowError
-		row.Err = slot.err
-		c.lastErr = slot.err
+		if slot.stream != nil && slot.stream.segID == segID {
+			slot.stream.closed = true
+			slot.stream.ready = false
+		}
 		if ev.LatencyMS > 0 {
 			row.LatencyMS = uint64(ev.LatencyMS)
+		}
+		// Match orig-voicekey Segments::done: if previous segments already produced text,
+		// preserve the accumulated text as usable Final rather than wiping earlier sentences!
+		if preserved := c.formatOutputTextLocked(slot.prefixRaw + slot.segRaw); strings.TrimSpace(preserved) != "" && c.mode == ModePick {
+			slot.text = preserved
+			row.Text = preserved
+			row.State = RowFinal
+			row.Err = ""
+		} else {
+			slot.err = msg
+			row.State = RowError
+			row.Err = slot.err
+			c.lastErr = slot.err
 		}
 		c.mu.Unlock()
 		c.onRowUpdated(gen)
@@ -1362,19 +1744,21 @@ func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.T
 		mode := c.mode
 		typer := c.typer
 		if ev.Text != "" {
-			slot.text = ev.Text
-			row.Text = ev.Text
-		} else if !(mode == ModeSingle && typer != nil && slot.text != "") {
-			// Empty final transcript without already-streamed single-channel text
-			slot.text = ""
-			row.Text = ""
+			slot.segRaw = ev.Text
+		} else if !(mode == ModeSingle && typer != nil && slot.segRaw != "") {
+			slot.segRaw = ""
 		}
 
 		slot.done = true
+		if slot.stream != nil && slot.stream.segID == segID {
+			slot.stream.closed = true
+			slot.stream.ready = false
+		}
 		if ev.LatencyMS > 0 {
 			row.LatencyMS = uint64(ev.LatencyMS)
 		}
-		text := c.formatOutputTextLocked(slot.text)
+		combinedRaw := slot.prefixRaw + slot.segRaw
+		text := c.formatOutputTextLocked(combinedRaw)
 		slot.text = text
 		row.Text = text
 
@@ -1384,12 +1768,15 @@ func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.T
 			slot.err = row.Err
 		} else {
 			row.State = RowFinal
+			row.Err = ""
 		}
 		if mode == ModeSingle && slotIdx == 0 {
 			c.liveText = text
 		}
 		c.mu.Unlock()
 
+		// Note: Do NOT call typer.Finish() prematurely here so multi-segment ResumeSession in ModeSingle
+		// can continue streaming into the same target editor until the session finishes to ModeIdle!
 		if mode == ModeSingle && typer != nil && text != "" {
 			if uerr := typer.Update(text); errors.Is(uerr, platform.ErrTargetFocusChanged) || typer.Degraded() {
 				c.mu.Lock()
@@ -1398,27 +1785,28 @@ func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.T
 				}
 				c.mu.Unlock()
 			}
-			typer.Finish()
 		}
 		c.onRowUpdated(gen)
 		return
 	}
 
-	// Partial transcript update
-	if ev.Text != "" && ev.Text != slot.text {
+	// Partial transcript update (appended onto any prior multi-segment prefixRaw)
+	if ev.Text != "" && ev.Text != slot.segRaw {
 		c.heardVoice = true
 		c.lastVoice = c.nowFn()
 	}
-	slot.text = ev.Text
-	row.Text = ev.Text
+	slot.segRaw = ev.Text
+	fullPartial := slot.prefixRaw + slot.segRaw
+	slot.text = fullPartial
+	row.Text = fullPartial
 	if ev.LatencyMS > 0 && row.LatencyMS == 0 {
 		row.LatencyMS = uint64(ev.LatencyMS)
 	}
 	if slotIdx == 0 {
-		c.liveText = ev.Text
+		c.liveText = fullPartial
 	}
 	lvl := c.lastLevel
-	hudTxt := ev.Text
+	hudTxt := fullPartial
 	if c.settings.LiveTextDisabled {
 		hudTxt = ""
 	}
@@ -1428,7 +1816,7 @@ func (c *Controller) handleTranscriptEvent(gen uint64, slotIdx int, ev vktypes.T
 
 	var hudWarning string
 	if mode == ModeSingle && typer != nil {
-		if uerr := typer.Update(ev.Text); errors.Is(uerr, platform.ErrTargetFocusChanged) || typer.Degraded() {
+		if uerr := typer.Update(fullPartial); errors.Is(uerr, platform.ErrTargetFocusChanged) || typer.Degraded() {
 			c.mu.Lock()
 			if c.gen == gen {
 				c.pendingText = typer.Pending()
@@ -1501,7 +1889,7 @@ func (c *Controller) onRowUpdated(gen uint64) {
 	shouldStartJev := false
 	var jevTok uint64
 	var jevCandidates []CandidateRow
-	if mode == ModePick && autoCommitIdx < 0 && !c.manualPicked && c.settings.JevEnabled && c.jevPick != nil {
+	if mode == ModePick && !c.recording && autoCommitIdx < 0 && !c.manualPicked && c.settings.JevEnabled && c.jevPick != nil {
 		quorum := (total*2 + 2) / 3
 		if finalCount >= quorum && !c.graceArm {
 			c.graceArm = true
@@ -1513,15 +1901,24 @@ func (c *Controller) onRowUpdated(gen uint64) {
 			})
 		}
 		if doneCount == total && finalCount > 0 && c.jevState == JevIdle {
-			c.jevToken++
-			jevTok = c.jevToken
-			c.jevState = JevBusy
-			shouldStartJev = true
-			jevCandidates = append([]CandidateRow(nil), c.rows...)
+			if finalCount == 1 && firstFinalIdx >= 0 {
+				autoCommitIdx = firstFinalIdx
+			} else {
+				c.timeoutToken++
+				c.jevToken++
+				jevTok = c.jevToken
+				c.jevState = JevBusy
+				shouldStartJev = true
+				jevCandidates = append([]CandidateRow(nil), c.rows...)
+			}
 		}
 	}
 
-	allDone := doneCount == total && total > 0
+	allDone := !c.recording && doneCount == total && total > 0
+	// In ModeSingle without active recording (e.g. provider emitted Final directly during tests), also allow completion:
+	if mode == ModeSingle && doneCount == total && total > 0 {
+		allDone = true
+	}
 	backend := c.backend
 	streamTyping := c.settings.StreamTyping
 	toastDur := c.settings.ToastDuration
@@ -1570,8 +1967,6 @@ func (c *Controller) onRowUpdated(gen uint64) {
 	}
 
 	if mode == ModePick && allDone && finalCount == 0 {
-		// Every channel failed or returned empty speech: play error cue and auto-recover to ModeIdle
-		// so the user never gets locked out by ErrSessionBusy!
 		c.playChimeAfterDuckRestore(audio.SoundError)
 		if toastDur > 0 {
 			c.mu.Lock()
@@ -1623,7 +2018,7 @@ func (c *Controller) showTransientHudToast(gen uint64, text, errMsg string) {
 
 func (c *Controller) onPickGraceExpired(gen, graceTok uint64) {
 	c.mu.Lock()
-	if c.gen != gen || c.graceTok != graceTok || c.mode != ModePick || c.manualPicked {
+	if c.gen != gen || c.graceTok != graceTok || c.mode != ModePick || c.recording || c.manualPicked {
 		c.mu.Unlock()
 		return
 	}
@@ -1631,6 +2026,7 @@ func (c *Controller) onPickGraceExpired(gen, graceTok uint64) {
 		c.mu.Unlock()
 		return
 	}
+	c.timeoutToken++
 	c.jevToken++
 	jevTok := c.jevToken
 	c.jevState = JevBusy
@@ -1690,8 +2086,18 @@ func (c *Controller) onHardTimeout(gen, tok uint64) {
 	c.finishToIdle(gen)
 }
 
-// HandlePickKey handles 1-9, Up, Down, Enter, and Escape while Pick mode is active,
-// and Enter (confirm) / Escape (dismiss) when a focus-changed pending transcript is awaiting confirmation.
+func (c *Controller) takeManualLocked() {
+	c.manualPicked = true
+	c.userPicked = true
+	c.jevToken++
+	if c.jevState == JevBusy {
+		c.jevState = JevIdle
+	}
+}
+
+// HandlePickKey handles 1-9 (select if unselected, commit if already selected — 1:1 with VoiceKey),
+// Tab/Up/Down, Enter, and Escape while Pick mode is active, and Enter/Escape when a focus-changed
+// pending transcript is awaiting confirmation.
 func (c *Controller) HandlePickKey(ctx context.Context, sp platform.Special) error {
 	c.mu.Lock()
 	if c.mode == ModeIdle && c.pendingText != "" {
@@ -1711,28 +2117,26 @@ func (c *Controller) HandlePickKey(ctx context.Context, sp platform.Special) err
 		return nil
 	}
 	if d, ok := sp.Digit(); ok && d >= 1 && d <= len(c.rows) {
+		idx := d - 1
+		c.takeManualLocked()
+		if c.selected == idx {
+			c.mu.Unlock()
+			return c.ChooseCandidate(ctx, idx)
+		}
+		c.selected = idx
 		c.mu.Unlock()
-		return c.ChooseCandidate(ctx, d-1)
+		c.emitPick()
+		return nil
 	}
 	switch sp {
 	case platform.SpecialUp:
-		c.manualPicked = true
-		c.userPicked = true
-		c.jevToken++
-		if c.jevState == JevBusy {
-			c.jevState = JevIdle
-		}
+		c.takeManualLocked()
 		c.selected = (c.selected + len(c.rows) - 1) % len(c.rows)
 		c.mu.Unlock()
 		c.emitPick()
 		return nil
-	case platform.SpecialDown:
-		c.manualPicked = true
-		c.userPicked = true
-		c.jevToken++
-		if c.jevState == JevBusy {
-			c.jevState = JevIdle
-		}
+	case platform.SpecialDown, platform.SpecialTab:
+		c.takeManualLocked()
 		c.selected = (c.selected + 1) % len(c.rows)
 		c.mu.Unlock()
 		c.emitPick()
@@ -1759,17 +2163,10 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 		c.mu.Unlock()
 		return fmt.Errorf("controller: invalid candidate index %d", idx)
 	}
-	c.manualPicked = true
-	c.userPicked = true
-	c.jevToken++
-	if c.jevState == JevBusy {
-		c.jevState = JevIdle
-	}
+	c.takeManualLocked()
 	c.selected = idx
 	row := c.rows[idx]
 
-	// If user pressed 1-9 / Enter while still speaking or awaiting cloud finalization,
-	// end recording immediately and auto-commit once final arrives!
 	if row.State == RowListen || row.State == RowWait {
 		c.choosePending = true
 		wasRec := c.recording
@@ -1827,6 +2224,7 @@ func (c *Controller) CancelSession() {
 	c.mu.Lock()
 	wasActive := c.recording || c.phase != phaseIdle || c.mode != ModeIdle
 	c.gen++
+	c.segGen++
 	c.jevToken++
 	c.chimeGen.Add(1)
 	c.recording = false
@@ -1834,18 +2232,20 @@ func (c *Controller) CancelSession() {
 	c.choosePending = false
 	c.phase = phaseIdle
 	c.mode = ModeIdle
+	c.lastLevel = 0
 	c.pendingText = ""
 	c.liveText = ""
-	c.audioQ = nil
 	c.preroll.Drain()
 	c.cancelTimersLocked()
 	capture := c.capture
 	ducked := c.ducked
 	ducker := c.ducker
 	c.ducked = false
+	segCancel := c.segCn
+	c.segCn = nil
 	cancel := c.sessionCn
 	c.sessionCn = nil
-	slots := c.sessions
+	streams := c.collectStreamsLocked()
 	c.sessions = nil
 	c.rows = nil
 	if c.typer != nil {
@@ -1860,16 +2260,14 @@ func (c *Controller) CancelSession() {
 	if ducked && ducker != nil {
 		ducker.SetActive(false)
 	}
+	if segCancel != nil {
+		segCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
-	for _, s := range slots {
-		if s.session != nil {
-			_ = s.session.Cancel()
-		}
-	}
-	if len(slots) > 0 {
-		go c.closeSlotEncoders(slots)
+	if len(streams) > 0 {
+		c.cleanupStreams(streams, true)
 	}
 	c.emitHudExplicit(0, "", "", true)
 	c.emitPick()
@@ -1890,23 +2288,36 @@ func (c *Controller) finishToIdleKeepHud(gen uint64) {
 		return
 	}
 	c.cancelTimersLocked()
+	capture := c.capture
+	wasCap := c.recording || c.phase == phasePrewarm || c.phase == phaseLive
 	c.mode = ModeIdle
 	c.phase = phaseIdle
 	c.recording = false
 	c.stopPending = false
 	c.choosePending = false
+	c.lastLevel = 0
 	c.liveText = ""
-	c.audioQ = nil
-	slots := c.sessions
+	if c.typer != nil {
+		c.typer.Finish()
+		c.typer = nil
+	}
+	streams := c.collectStreamsLocked()
 	c.sessions = nil
 	c.rows = nil
+	if c.segCn != nil {
+		c.segCn()
+		c.segCn = nil
+	}
 	if c.sessionCn != nil {
 		c.sessionCn()
 		c.sessionCn = nil
 	}
 	c.mu.Unlock()
-	if len(slots) > 0 {
-		go c.closeSlotEncoders(slots)
+	if wasCap && capture != nil {
+		_ = capture.Stop()
+	}
+	if len(streams) > 0 {
+		go c.cleanupStreams(streams, false)
 	}
 	c.emitPick()
 }
@@ -1958,7 +2369,6 @@ func (c *Controller) emitHudExplicit(level float32, text, errMsg string, allowTo
 	}
 	mode := c.mode
 	if mode == ModePick || mode == ModeCompare {
-		// Never display floating single-channel HUD pill on top of Pick or Compare!
 		mode = ModeIdle
 	}
 	snap := HudSnapshot{
@@ -1985,12 +2395,20 @@ func (c *Controller) emitPick() {
 		rows = make([]CandidateRow, len(c.rows))
 		copy(rows, c.rows)
 	}
+	lvl := float32(0)
+	if c.recording && c.mode == ModePick {
+		lvl = c.lastLevel
+	}
 	snap := PickSnapshot{
-		Mode:      c.mode,
-		Recording: c.recording && c.mode == ModePick,
-		Rows:      rows,
-		Selected:  c.selected,
-		Jev:       c.jevState,
+		Mode:         c.mode,
+		Recording:    c.recording && c.mode == ModePick,
+		AutoStop:     c.autoStop,
+		Level:        lvl,
+		HoldKeyLabel: c.settings.HoldKeyLabel,
+		TapKeyLabel:  c.settings.TapKeyLabel,
+		Rows:         rows,
+		Selected:     c.selected,
+		Jev:          c.jevState,
 	}
 	c.mu.Unlock()
 	if cb != nil {
@@ -2001,7 +2419,7 @@ func (c *Controller) emitPick() {
 func (c *Controller) emitCompare() {
 	c.mu.Lock()
 	cb := c.callbacks.OnCompare
-	if c.mode != ModeCompare || cb == nil {
+	if cb == nil || c.mode != ModeCompare {
 		c.mu.Unlock()
 		return
 	}

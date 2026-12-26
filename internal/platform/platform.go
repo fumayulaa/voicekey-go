@@ -53,6 +53,7 @@ const (
 	SpecialEnter
 	SpecialUp
 	SpecialDown
+	SpecialTab
 	SpecialDigit0
 	SpecialDigit1
 	SpecialDigit2
@@ -137,8 +138,9 @@ func (a FrontApp) SameTarget(other FrontApp) bool {
 }
 
 // SameEditLocation verifies that focus remains on the exact same input control AND that the
-// collapsed caret offset matches expectedCaret. Required before sending destructive Backspaces
-// so intra-window tab/field switches or manual cursor moves never delete unrelated user text.
+// collapsed caret offset matches expectedCaret. Required when the OS provides exact caret
+// coordinates (Win32 Edit/RichEdit or macOS AX) so intra-window tab/field switches or manual
+// cursor moves never delete unrelated user text.
 func (a FrontApp) SameEditLocation(cur FrontApp, expectedCaret int) bool {
 	if !a.SameTarget(cur) {
 		return false

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -36,7 +37,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/wasmhost"
 )
 
-const AppVersion = "1.0.6"
+const AppVersion = "1.0.7"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -427,13 +428,15 @@ func buildControllerSettings(cfg settings.Settings) controller.Settings {
 		PickMode:            cfg.Channel == "all",
 		PickCounts:          pickCounts,
 		LastPick:            lastPick,
+		HoldKeyLabel:        cfg.HoldDisplayName(),
+		TapKeyLabel:         cfg.TapDisplayName(),
 		StreamTyping:        cfg.Streaming,
 		LiveTextDisabled:    !cfg.LiveText,
 		SilenceStopDisabled: !cfg.SilenceStop,
 		StripPunctuation:    cfg.StripPunctuation,
 		AddTrailingSpace:    cfg.AddTrailingSpace,
 		PostSpeechSilence:   time.Duration(cfg.Silence * float64(time.Second)),
-		FramePace:           12 * time.Millisecond,
+		FramePace:           0,
 		ToastDuration:       2200 * time.Millisecond,
 		VolumeDuckEnabled:   cfg.LowerSystemVolume,
 		VolumeFraction:      cfg.RetainedSystemVolumeFraction(),
@@ -463,7 +466,7 @@ func runDesktopApp(args []string) error {
 		}
 	}
 	if shouldReplace {
-		if !quitRunningDaemonAndAcquireLock(dataDir, 4*time.Second) {
+		if !quitRunningDaemonAndAcquireLock(dataDir, 8*time.Second) {
 			return nil
 		}
 	} else if !mygo.App.RequestSingleInstanceLock() {
@@ -706,6 +709,7 @@ func runDesktopApp(args []string) error {
 	var stateMu sync.Mutex
 	var pickActive, hudPending bool
 	var hudShownOnce, pickShownOnce bool
+	var lastPickRowCount int
 	syncHotkeyPicking := func() {
 		stateMu.Lock()
 		picking := pickActive || hudPending
@@ -788,15 +792,19 @@ func runDesktopApp(args []string) error {
 				pickWin.Update(func() {
 					pickState.Apply(snap)
 					if showPick {
+						rowCount := len(snap.Rows)
 						if !wasActive || !pickShownOnce || !pickWin.IsVisible() {
-							vkui.PositionPickWindow(pickWin, caret, hasCaret, len(snap.Rows))
+							vkui.PositionPickWindow(pickWin, caret, hasCaret, rowCount)
 							pickShownOnce = true
-						} else {
+							lastPickRowCount = rowCount
+							pickWin.ShowInactive()
+						} else if rowCount != lastPickRowCount {
 							b := pickWin.Bounds()
-							vkui.ResizePickWindow(pickWin, b.X, b.Y, len(snap.Rows))
+							vkui.ResizePickWindow(pickWin, b.X, b.Y, rowCount)
+							lastPickRowCount = rowCount
 						}
-						pickWin.ShowInactive()
 					} else {
+						lastPickRowCount = 0
 						pickWin.Hide()
 					}
 				})
@@ -990,6 +998,8 @@ func runDesktopApp(args []string) error {
 			sp = platform.SpecialUp
 		case "down":
 			sp = platform.SpecialDown
+		case "tab":
+			sp = platform.SpecialTab
 		case "enter", "return":
 			sp = platform.SpecialEnter
 		case "esc", "escape":
@@ -1150,6 +1160,32 @@ func runDesktopApp(args []string) error {
 			})
 		}()
 		return map[string]any{"quitting": true}, nil
+	})
+	ipcSrv.Register(ipc.MethodDaemonRestart, func(_ context.Context, _ json.RawMessage) (any, error) {
+		exe, err := os.Executable()
+		if err != nil {
+			return nil, err
+		}
+		for _, suf := range []string{".old.exe", ".bak.exe", "-old.exe", "-bak.exe"} {
+			if strings.HasSuffix(strings.ToLower(exe), suf) {
+				cand := exe[:len(exe)-len(suf)] + ".exe"
+				if _, stErr := os.Stat(cand); stErr == nil {
+					exe = cand
+				}
+				break
+			}
+		}
+		spawnArgs := []string{"--tray-only", "--replace", "--data-dir", dataDir}
+		appQuitting.Store(true)
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			cmd := exec.Command(exe, spawnArgs...)
+			_ = cmd.Start()
+			mygo.RunOnMain(func() {
+				mygo.App.Quit()
+			})
+		}()
+		return map[string]any{"restarting": true, "executable": exe}, nil
 	})
 	_ = ipcSrv.Start(appCtx)
 	defer ipcSrv.Close()
@@ -1677,6 +1713,7 @@ func runDesktopApp(args []string) error {
 			}
 		})
 		hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
+		hm.SetOnNavigate(ctl.NotifyUserNavigation)
 		syncHotkeyPicking()
 
 		go func() {

@@ -104,50 +104,51 @@ func DefaultHotkeyConfig() HotkeyConfig {
 	return ResolveHotkeyConfig("rightAlt", nil, nil)
 }
 
-// ResolveHoldKeyCode resolves a logical holdKey ID (including legacy camelCase settings IDs
-// such as "rightAlt", "rightCtrl", "rightCmd", "leftAlt", "fn") to the active OS virtual keycode.
+func normalizeHoldKeyAlias(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "rightalt", "rightoption", "ralt":
+		return "ralt"
+	case "rightctrl", "rctrl":
+		return "rctrl"
+	case "rightshift", "rshift":
+		return "rshift"
+	case "rightcmd", "rcmd":
+		return "rcmd"
+	case "rightwin", "rwin":
+		return "rwin"
+	case "rightsuper", "rsuper":
+		return "rsuper"
+	case "leftalt", "leftoption", "lalt":
+		return "lalt"
+	case "fn", "globe":
+		return "fn"
+	default:
+		return norm
+	}
+}
+
+// ResolveHoldKeyCode resolves a logical holdKey ID (supporting both camelCase settings IDs
+// such as "rightAlt", "rightCtrl", "rightShift" and short aliases "ralt", "rctrl", "rshift")
+// to the active OS virtual keycode.
 func ResolveHoldKeyCode(holdID string) (uint32, bool) {
-	norm := strings.ToLower(strings.TrimSpace(holdID))
-	aliases := map[string]string{
-		"rightalt":    "ralt",
-		"rightoption": "ralt",
-		"ralt":        "ralt",
-		"rightctrl":   "rctrl",
-		"rctrl":       "rctrl",
-		"rightshift":  "rshift",
-		"rshift":      "rshift",
-		"rightcmd":    "rcmd",
-		"rcmd":        "rcmd",
-		"rightwin":    "rwin",
-		"rwin":        "rwin",
-		"rightsuper":  "rsuper",
-		"rsuper":      "rsuper",
-		"leftalt":     "lalt",
-		"leftoption":  "lalt",
-		"lalt":        "lalt",
-		"fn":          "fn",
-		"globe":       "fn",
-		"f13":         "f13",
-	}
-	if mapped, ok := aliases[norm]; ok {
-		norm = mapped
-	}
+	norm := normalizeHoldKeyAlias(holdID)
 	keys := AvailableHoldKeys()
 	for _, k := range keys {
-		if strings.ToLower(k.ID) == norm {
+		if normalizeHoldKeyAlias(k.ID) == norm {
 			return k.Code, true
 		}
 	}
 	if norm == "rcmd" || norm == "rwin" || norm == "rsuper" {
 		for _, k := range keys {
-			switch strings.ToLower(k.ID) {
+			switch normalizeHoldKeyAlias(k.ID) {
 			case "rcmd", "rwin", "rsuper":
 				return k.Code, true
 			}
 		}
 	}
 	for _, k := range keys {
-		if strings.ToLower(k.ID) == "ralt" {
+		if normalizeHoldKeyAlias(k.ID) == "ralt" {
 			return k.Code, true
 		}
 	}
@@ -224,6 +225,36 @@ func ValidHold(codes []uint32) bool {
 	}
 }
 
+// NormalizeWinLLKey normalizes generic Win32 WH_KEYBOARD_LL modifier virtual-key codes
+// (0x10 VK_SHIFT, 0x11 VK_CONTROL, 0x12 VK_MENU) using LLKHF_EXTENDED (0x01) and scanCode,
+// and filters out synthetic Left Ctrl (scanCode 0x21D / 0x02xx) injected by Windows AltGr layouts
+// right before Right Alt (0xA5), ensuring Right Alt hold and Right Ctrl tap always fire reliably.
+func NormalizeWinLLKey(vkCode, scanCode, flags uint32) (normVK uint32, ignore bool) {
+	const llkhfExtended uint32 = 0x01
+	if (vkCode == 0xA2 || vkCode == 0x11) && (scanCode == 0x21D || (scanCode&0xFF00) == 0x0200) {
+		return vkCode, true
+	}
+	switch vkCode {
+	case 0x11: // VK_CONTROL
+		if flags&llkhfExtended != 0 {
+			return 0xA3, false // Right Ctrl
+		}
+		return 0xA2, false // Left Ctrl
+	case 0x12: // VK_MENU (Alt)
+		if flags&llkhfExtended != 0 {
+			return 0xA5, false // Right Alt
+		}
+		return 0xA4, false // Left Alt
+	case 0x10: // VK_SHIFT
+		if (scanCode&0xFF) == 0x36 || flags&llkhfExtended != 0 {
+			return 0xA1, false // Right Shift
+		}
+		return 0xA0, false // Left Shift
+	default:
+		return vkCode, false
+	}
+}
+
 // HotkeyMachine is a 1:1 Go port of VoiceKey's hotkey.rs state machine.
 type HotkeyMachine struct {
 	mu           sync.Mutex
@@ -231,6 +262,7 @@ type HotkeyMachine struct {
 	swallowMods  bool
 	replayKey    func(code uint32, down bool)
 	emit         func(HotEvent)
+	onNavigate   func()
 	nowFn        func() time.Time
 	scheduleFn   func(d time.Duration, fn func())
 	picking      atomic.Bool
@@ -323,6 +355,15 @@ func (m *HotkeyMachine) SetRecording(recording, isHold bool) {
 // SetPaused pauses/resumes global hotkey processing.
 func (m *HotkeyMachine) SetPaused(v bool) { m.paused.Store(v) }
 
+// SetOnNavigate registers an optional callback invoked whenever the user presses a physical
+// cursor/field navigation key (Tab, Arrows, Home/End, PgUp/PgDn, Backspace, Delete) that is
+// not swallowed by Pick or shortcut recording, allowing streaming Typer to halt backspaces safely.
+func (m *HotkeyMachine) SetOnNavigate(fn func()) {
+	m.mu.Lock()
+	m.onNavigate = fn
+	m.mu.Unlock()
+}
+
 // SetClockAndScheduler overrides time and timer scheduling for deterministic unit tests.
 func (m *HotkeyMachine) SetClockAndScheduler(now func() time.Time, schedule func(time.Duration, func())) {
 	m.mu.Lock()
@@ -389,8 +430,15 @@ func (m *HotkeyMachine) Handle(e KeyEvent) bool {
 	}
 
 	swallow := m.handleLocked(e, emitLater, replayLater)
+	var navFn func()
+	if !swallow && e.Kind == KeyDown && IsNavigationKey(e.Code) {
+		navFn = m.onNavigate
+	}
 	m.mu.Unlock()
 
+	if navFn != nil {
+		navFn()
+	}
 	for _, r := range replays {
 		m.replay(r.code, r.down)
 	}
@@ -492,7 +540,7 @@ func (m *HotkeyMachine) handleLocked(
 		}
 		ours := e.Code == targetCode && (e.Code == m.cfg.Hold || (hasTap && e.Code == tapCode))
 		if !ours {
-			if m.hasDown && !m.active {
+			if pressed && m.hasDown && !m.active {
 				m.cancelPendingLocked(emit, replay)
 			}
 			return false

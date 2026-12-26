@@ -72,8 +72,14 @@ type settingsPalette struct {
 	Danger     s.Color
 	White      s.Color
 	TrackBg    s.Color
+	BtnBg      s.Color
+	NavBg      s.Color
 
 	CardStyle      s.Attr
+	BtnStyle       s.Attr
+	NavBtnStyle    s.Attr
+	InputStyle     s.Attr
+	DangerBtnStyle s.Attr
 	PageTitleStyle s.Attr
 	BodyStyle      s.Attr
 	MutedStyle     s.Attr
@@ -100,6 +106,8 @@ func resolveSettingsPalette(theme string) settingsPalette {
 			Danger:     s.Hex("#f87171"),
 			White:      s.Hex("#ffffff"),
 			TrackBg:    s.Hex("#262c3e"),
+			BtnBg:      s.Hex("#23293d"),
+			NavBg:      s.Hex("#1b2030"),
 		}
 	} else {
 		p = settingsPalette{
@@ -119,6 +127,8 @@ func resolveSettingsPalette(theme string) settingsPalette {
 			Danger:     s.Hex("#dc2626"),
 			White:      s.Hex("#ffffff"),
 			TrackBg:    s.Hex("#e5e7eb"),
+			BtnBg:      s.Hex("#eef1f7"),
+			NavBg:      s.Hex("#eaedf4"),
 		}
 	}
 	p.CardStyle = s.Of(
@@ -129,10 +139,32 @@ func resolveSettingsPalette(theme string) settingsPalette {
 		s.BorderWidth(1),
 		s.BorderColor(p.Border),
 	)
+	p.BtnStyle = s.Of(
+		s.Background(p.BtnBg),
+		s.TextColor(p.TextMain),
+		s.BorderWidth(1),
+		s.BorderColor(p.Border),
+	)
+	p.NavBtnStyle = s.Of(
+		s.Width(s.Fill),
+		s.Background(p.NavBg),
+		s.TextColor(p.TextMain),
+		s.BorderWidth(1),
+		s.BorderColor(p.Border),
+	)
+	p.InputStyle = s.Of(s.Background(p.BtnBg), s.TextColor(p.TextMain), s.BorderWidth(1), s.BorderColor(p.Border))
+	p.DangerBtnStyle = s.Of(s.Background(p.BtnBg), s.TextColor(p.Danger), s.BorderWidth(1), s.BorderColor(p.Danger))
 	p.PageTitleStyle = s.Of(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(p.TextMain))
 	p.BodyStyle = s.Of(s.FontSize(13), s.TextColor(p.TextMain))
 	p.MutedStyle = s.Of(s.FontSize(12), s.TextColor(p.TextMute))
 	return p
+}
+
+func themedSwitch(sig *ui.Signal[bool], label string, pal settingsPalette) {
+	ui.Row().Style(s.Of(s.Gap(8), s.Align(s.Center))).Children(func() {
+		ui.Switch(sig, "")
+		ui.Text(label).Style(pal.BodyStyle)
+	})
 }
 
 func resolveActiveMicInfo(mics []audio.DeviceInfo, selectedID string) (name string, isDefault bool, isVirtual bool) {
@@ -443,7 +475,7 @@ func SettingsView(state *SettingsState) func() {
 							active := state.ActivePage.Get()
 							for _, item := range settingsNavItems {
 								it := item
-								btnStyle := s.Of(s.Width(s.Fill), s.TextColor(pal.TextMain))
+								btnStyle := pal.NavBtnStyle
 								if active == it.page {
 									btnStyle = s.Of(s.Width(s.Fill), s.Background(pal.Accent), s.TextColor(pal.White))
 								}
@@ -515,7 +547,7 @@ func renderOnboarding(state *SettingsState, pal settingsPalette) {
 		labels := []string{"1. 权限", "2. 麦克风电平", "3. 试说体验"}
 		for i, l := range labels {
 			idx := i
-			st := s.Of()
+			st := pal.BtnStyle
 			if step == idx {
 				st = s.Of(s.Background(pal.Accent), s.TextColor(pal.White))
 			}
@@ -540,7 +572,7 @@ func renderOnboarding(state *SettingsState, pal settingsPalette) {
 					return "请授予辅助功能 / 全局快捷键与麦克风权限"
 				}).Style(pal.MutedStyle)
 				ui.Row().Style(s.Gap(8)).Children(func() {
-					ui.Button("重新检测权限").OnClick(func() {
+					ui.Button("重新检测权限").Style(pal.BtnStyle).OnClick(func() {
 						if state.OnRequestPermission != nil {
 							state.OnRequestPermission()
 						}
@@ -636,7 +668,7 @@ func renderRecognize(state *SettingsState, pal settingsPalette) {
 				ui.Row().Style(s.Gap(6)).Children(func() {
 					for _, opt := range opts {
 						eng := opt
-						st := s.Of()
+						st := pal.BtnStyle
 						if active == eng.id {
 							st = s.Of(s.Background(pal.Accent), s.TextColor(pal.White))
 						}
@@ -663,7 +695,7 @@ func renderRecognize(state *SettingsState, pal settingsPalette) {
 								for _, mOpt := range multiCandidateEngines {
 									mo := mOpt
 									on := slices.Contains(selectedMulti, mo.id)
-									bst := s.Of()
+									bst := pal.BtnStyle
 									if on {
 										bst = s.Of(s.Background(pal.Accent), s.TextColor(pal.White))
 									}
@@ -695,10 +727,10 @@ func renderRecognize(state *SettingsState, pal settingsPalette) {
 	ui.Box().Style(pal.CardStyle).Children(func() {
 		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
-				ui.Switch(state.StreamTyping, "边说边上屏（流式 Diff 注入）")
-				ui.Switch(state.LiveText, "HUD 胶囊实时显示流式字幕")
+				themedSwitch(state.StreamTyping, "边说边上屏（流式 Diff 注入）", pal)
+				themedSwitch(state.LiveText, "HUD 胶囊实时显示流式字幕", pal)
 			})
-			ui.Switch(state.SilenceStop, "点按模式下说话停顿后自动结束录音")
+			themedSwitch(state.SilenceStop, "点按模式下说话停顿后自动结束录音", pal)
 			ui.Box().
 				Style(s.Of(
 					s.Width(s.Fill),
@@ -716,7 +748,7 @@ func renderRecognize(state *SettingsState, pal settingsPalette) {
 				ui.Text(func() string {
 					return fmt.Sprintf("停顿自动结束阈值：%.1f 秒（说话电平 > 0.3 触发语音段）", state.PostSpeechSeconds.Get())
 				}).Style(pal.BodyStyle)
-				ui.Button("应用参数").OnClick(func() { state.notifySync() })
+				ui.Button("应用参数").Style(pal.BtnStyle).OnClick(func() { state.notifySync() })
 			})
 			ui.Slider(state.PostSpeechSeconds, 1.0, 5.0)
 		})
@@ -726,7 +758,7 @@ func renderRecognize(state *SettingsState, pal settingsPalette) {
 func renderPlugins(state *SettingsState, pal settingsPalette) {
 	ui.Text("WASM 插件沙盒与容灾路由").Style(pal.PageTitleStyle)
 	ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(8), s.Align(s.Center))).Children(func() {
-		ui.TextInput(state.InstallQuery).Style(s.Grow(1))
+		ui.TextInput(state.InstallQuery).Style(s.Of(s.Grow(1), pal.InputStyle))
 		ui.Button("安装 voicekey-plugin").
 			Style(s.Of(s.Background(pal.Accent), s.TextColor(pal.White))).
 			OnClick(func() {
@@ -737,7 +769,7 @@ func renderPlugins(state *SettingsState, pal settingsPalette) {
 	})
 	ui.Row().Style(s.Of(s.Gap(8), s.Align(s.Center))).Children(func() {
 		ui.Text("故障转移路由组：").Style(pal.MutedStyle)
-		ui.TextInput(state.RoutingGroup).Style(s.Width(240))
+		ui.TextInput(state.RoutingGroup).Style(s.Of(s.Width(240), pal.InputStyle))
 		ui.Text("策略：smart（指数退避冷却 + 自动摘除故障节点）").Style(pal.MutedStyle)
 	})
 	plugins := state.Plugins.Get()
@@ -780,12 +812,12 @@ func renderPlugins(state *SettingsState, pal settingsPalette) {
 							if pm.Enabled {
 								label = "禁用"
 							}
-							ui.Button(label).OnClick(func() {
+							ui.Button(label).Style(pal.BtnStyle).OnClick(func() {
 								if state.OnTogglePlugin != nil {
 									state.OnTogglePlugin(pm.ID, !pm.Enabled)
 								}
 							})
-							ui.Button("移除").Style(s.TextColor(pal.Danger)).OnClick(func() {
+							ui.Button("移除").Style(pal.DangerBtnStyle).OnClick(func() {
 								if state.OnRemovePlugin != nil {
 									state.OnRemovePlugin(pm.ID)
 								}
@@ -811,13 +843,13 @@ func renderAccounts(state *SettingsState, pal settingsPalette) {
 					}).Style(s.Of(s.FontSize(12), s.TextColor(pal.Accent)))
 				})
 				ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(8), s.Align(s.Center))).Children(func() {
-					ui.TextInput(a.Cookie).Style(s.Grow(1))
-					ui.Button("保存 Cookie").OnClick(func() {
+					ui.TextInput(a.Cookie).Style(s.Of(s.Grow(1), pal.InputStyle))
+					ui.Button("保存 Cookie").Style(pal.BtnStyle).OnClick(func() {
 						if state.OnSaveCookie != nil {
 							state.OnSaveCookie(a.ID, a.Cookie.Peek())
 						}
 					})
-					ui.Button("WebView 登录").OnClick(func() {
+					ui.Button("WebView 登录").Style(pal.BtnStyle).OnClick(func() {
 						if state.OnOpenWebLogin != nil {
 							state.OnOpenWebLogin(a)
 						}
@@ -866,7 +898,7 @@ func renderCompare(state *SettingsState, pal settingsPalette) {
 					state.OnStartCompare()
 				}
 			})
-		ui.Button("停止").OnClick(func() {
+		ui.Button("停止").Style(pal.BtnStyle).OnClick(func() {
 			state.Comparing.Set(false)
 			if state.OnStopCompare != nil {
 				state.OnStopCompare()
@@ -957,7 +989,7 @@ func renderJev(state *SettingsState, pal settingsPalette) {
 	ui.Text("Jev 智能择优").Style(pal.PageTitleStyle)
 	ui.Box().Style(pal.CardStyle).Children(func() {
 		ui.Column().Style(s.Gap(10)).Children(func() {
-			ui.Switch(state.JevEnabled, "启用 Jev 多通道定稿自动择优上屏")
+			themedSwitch(state.JevEnabled, "启用 Jev 多通道定稿自动择优上屏", pal)
 			ui.Text(func() string {
 				return fmt.Sprintf("达到比例阈值后宽限等待：%.0f ms", state.JevWaitMS.Get())
 			}).Style(pal.BodyStyle)
@@ -971,7 +1003,7 @@ func renderJev(state *SettingsState, pal settingsPalette) {
 					{"all", "全部定稿"},
 				} {
 					o := opt
-					bst := s.Of()
+					bst := pal.BtnStyle
 					if curTh == o.id {
 						bst = s.Of(s.Background(pal.Accent), s.TextColor(pal.White))
 					}
@@ -980,7 +1012,7 @@ func renderJev(state *SettingsState, pal settingsPalette) {
 						state.notifySync()
 					})
 				}
-				ui.Button("保存 Jev 设置").OnClick(func() { state.notifySync() })
+				ui.Button("保存 Jev 设置").Style(pal.BtnStyle).OnClick(func() { state.notifySync() })
 			})
 		})
 	})
@@ -1001,14 +1033,14 @@ func renderHotkeys(state *SettingsState, pal settingsPalette) {
 				}).Style(s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(pal.TextMain)))
 
 				if recMode == "hold" {
-					ui.Button("取消录制").OnClick(func() {
+					ui.Button("取消录制").Style(pal.BtnStyle).OnClick(func() {
 						state.RecordingHotkey.Set("")
 						if state.OnCancelRecordHotkey != nil {
 							state.OnCancelRecordHotkey()
 						}
 					})
 				} else {
-					ui.Button("录制自定义组合").OnClick(func() {
+					ui.Button("录制自定义组合").Style(pal.BtnStyle).OnClick(func() {
 						state.RecordingHotkey.Set("hold")
 						if state.OnStartRecordHotkey != nil {
 							state.OnStartRecordHotkey(true)
@@ -1021,8 +1053,8 @@ func renderHotkeys(state *SettingsState, pal settingsPalette) {
 			ui.Row().Style(s.Gap(6)).Children(func() {
 				for _, hk := range state.AvailableHoldKeys {
 					k := hk
-					bst := s.Of()
-					if curHoldID == strings.ToLower(k.ID) || (curHoldID == "rightalt" && k.ID == "ralt") || (curHoldID == "rightctrl" && k.ID == "rctrl") || (curHoldID == "rightshift" && k.ID == "rshift") {
+					bst := pal.BtnStyle
+					if curHoldID == strings.ToLower(k.ID) || (curHoldID == "rightalt" && k.ID == "ralt") || (curHoldID == "ralt" && strings.EqualFold(k.ID, "rightAlt")) || (curHoldID == "rightctrl" && k.ID == "rctrl") || (curHoldID == "rctrl" && strings.EqualFold(k.ID, "rightCtrl")) || (curHoldID == "rightshift" && k.ID == "rshift") || (curHoldID == "rshift" && strings.EqualFold(k.ID, "rightShift")) {
 						bst = s.Of(s.Background(pal.Accent), s.TextColor(pal.White))
 					}
 					ui.Button(k.Name).Style(bst).OnClick(func() {
@@ -1053,7 +1085,7 @@ func renderHotkeys(state *SettingsState, pal settingsPalette) {
 			})
 
 			if recMode == "tap" {
-				ui.Button("取消录制").OnClick(func() {
+				ui.Button("取消录制").Style(pal.BtnStyle).OnClick(func() {
 					state.RecordingHotkey.Set("")
 					if state.OnCancelRecordHotkey != nil {
 						state.OnCancelRecordHotkey()
@@ -1087,7 +1119,7 @@ func renderAudio(state *SettingsState, pal settingsPalette) {
 					label = "当前麦克风：系统默认（" + activeName + "）"
 				}
 				ui.Text(label).Style(s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(pal.TextMain)))
-				ui.Button("刷新设备").OnClick(func() {
+				ui.Button("刷新设备").Style(pal.BtnStyle).OnClick(func() {
 					if state.OnRefreshMics != nil {
 						state.OnRefreshMics()
 					}
@@ -1112,7 +1144,7 @@ func renderAudio(state *SettingsState, pal settingsPalette) {
 
 			ui.ScrollView().Style(s.Of(s.Width(s.Fill), s.Height(156))).Children(func() {
 				ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
-					defStyle := s.Of(s.Width(s.Fill), s.TextColor(pal.TextMain))
+					defStyle := s.Of(s.Width(s.Fill), s.Background(pal.BtnBg), s.TextColor(pal.TextMain), s.BorderWidth(1), s.BorderColor(pal.Border))
 					if curMicID == "" {
 						defStyle = s.Of(s.Width(s.Fill), s.Background(pal.Accent), s.TextColor(pal.White))
 					}
@@ -1146,7 +1178,7 @@ func renderAudio(state *SettingsState, pal settingsPalette) {
 						if len(tags) > 0 {
 							rowLabel += "  [" + strings.Join(tags, " · ") + "]"
 						}
-						bst := s.Of(s.Width(s.Fill), s.TextColor(pal.TextMain))
+						bst := s.Of(s.Width(s.Fill), s.Background(pal.BtnBg), s.TextColor(pal.TextMain), s.BorderWidth(1), s.BorderColor(pal.Border))
 						if curMicID == dev.ID {
 							bst = s.Of(s.Width(s.Fill), s.Background(pal.Accent), s.TextColor(pal.White))
 						}
@@ -1166,19 +1198,19 @@ func renderAudio(state *SettingsState, pal settingsPalette) {
 			renderMeterBars(state.MicLevel, pal.TrackBg)
 
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
-				ui.Switch(state.SoundEnabled, "播放开始 / 处理 / 错误提示音")
-				ui.Button("试听提示音").OnClick(func() {
+				themedSwitch(state.SoundEnabled, "播放开始 / 处理 / 错误提示音", pal)
+				ui.Button("试听提示音").Style(pal.BtnStyle).OnClick(func() {
 					if state.OnPreviewSound != nil {
 						state.OnPreviewSound()
 					}
 				})
 			})
-			ui.Switch(state.VolumeDucking, "录音期间平滑压低系统输出音量")
+			themedSwitch(state.VolumeDucking, "录音期间平滑压低系统输出音量", pal)
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
 				ui.Text(func() string {
 					return fmt.Sprintf("压低幅度：%.0f%%", state.VolumeReduction.Get())
 				}).Style(pal.MutedStyle)
-				ui.Button("保存音频设置").OnClick(func() { state.notifySync() })
+				ui.Button("保存音频设置").Style(pal.BtnStyle).OnClick(func() { state.notifySync() })
 			})
 			ui.Slider(state.VolumeReduction, 20, 100)
 		})
@@ -1213,10 +1245,10 @@ func renderOutput(state *SettingsState, pal settingsPalette) {
 	ui.Text("文本输出与后处理").Style(pal.PageTitleStyle)
 	ui.Box().Style(pal.CardStyle).Children(func() {
 		ui.Column().Style(s.Gap(12)).Children(func() {
-			ui.Switch(state.PasteFallback, "优先使用单线程剪贴板事务粘贴（自动快照并在 500ms 后无损还原）")
-			ui.Switch(state.StripPunctuation, "自动去除句末标点符号")
-			ui.Switch(state.AddTrailing, "英文/句末自动补充尾随空格")
-			ui.Button("保存输出设置").OnClick(func() { state.notifySync() })
+			themedSwitch(state.PasteFallback, "优先使用单线程剪贴板事务粘贴（自动快照并在 500ms 后无损还原）", pal)
+			themedSwitch(state.StripPunctuation, "自动去除句末标点符号", pal)
+			themedSwitch(state.AddTrailing, "英文/句末自动补充尾随空格", pal)
+			ui.Button("保存输出设置").Style(pal.BtnStyle).OnClick(func() { state.notifySync() })
 		})
 	})
 }
@@ -1226,8 +1258,8 @@ func renderGeneral(state *SettingsState, pal settingsPalette) {
 	ui.Box().Style(pal.CardStyle).Children(func() {
 		ui.Column().Style(s.Gap(12)).Children(func() {
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
-				ui.Switch(state.OpenAtLogin, "开机自动启动")
-				ui.Button("应用开机自启").OnClick(func() {
+				themedSwitch(state.OpenAtLogin, "开机自动启动", pal)
+				ui.Button("应用开机自启").Style(pal.BtnStyle).OnClick(func() {
 					if state.OnOpenAtLoginChanged != nil {
 						state.OnOpenAtLoginChanged(state.OpenAtLogin.Peek())
 					} else {
@@ -1241,7 +1273,7 @@ func renderGeneral(state *SettingsState, pal settingsPalette) {
 				ui.Text("外观主题：").Style(pal.BodyStyle)
 				for _, th := range []string{"system", "light", "dark"} {
 					themeID := th
-					st := s.Of(s.TextColor(pal.TextMain))
+					st := pal.BtnStyle
 					if theme == themeID {
 						st = s.Of(s.Background(pal.Accent), s.TextColor(pal.White))
 					}
@@ -1293,7 +1325,7 @@ func deepLinkConfirmViewWithPalette(manifest *vktypes.PluginManifest, pal settin
 						}
 					}
 					ui.Row().Style(s.Gap(12)).Children(func() {
-						ui.Button("拒绝").OnClick(func() {
+						ui.Button("拒绝").Style(pal.BtnStyle).OnClick(func() {
 							if onDeny != nil {
 								onDeny()
 							}

@@ -850,34 +850,46 @@ func LookupSpecial(code uint32) Special {
 	switch code {
 	case x11KeyEscape:
 		return SpecialEscape
-	case x11KeyReturn:
+	case x11KeyReturn, 104:
 		return SpecialEnter
 	case x11KeyUp:
 		return SpecialUp
 	case x11KeyDown:
 		return SpecialDown
-	case 19:
+	case 23:
+		return SpecialTab
+	case 19, 90:
 		return SpecialDigit0
-	case 10:
+	case 10, 87:
 		return SpecialDigit1
-	case 11:
+	case 11, 88:
 		return SpecialDigit2
-	case 12:
+	case 12, 89:
 		return SpecialDigit3
-	case 13:
+	case 13, 83:
 		return SpecialDigit4
-	case 14:
+	case 14, 84:
 		return SpecialDigit5
-	case 15:
+	case 15, 85:
 		return SpecialDigit6
-	case 16:
+	case 16, 79:
 		return SpecialDigit7
-	case 17:
+	case 17, 80:
 		return SpecialDigit8
-	case 18:
+	case 18, 81:
 		return SpecialDigit9
 	default:
 		return SpecialNone
+	}
+}
+
+// IsNavigationKey reports whether code moves the text caret or switches focused fields.
+func IsNavigationKey(code uint32) bool {
+	switch code {
+	case 22, 23, 110, 111, 112, 113, 114, 115, 116, 117, 119:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -28,7 +28,7 @@ func main() {
 
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|reload|quit|deeplink URL>")
+		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|tab|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|reload|restart|quit|deeplink URL>")
 		os.Exit(2)
 	}
 
@@ -90,7 +90,7 @@ func main() {
 		params = ipc.SimHotParams{Action: "hold", HoldMS: holdMS}
 	case "pick":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "Usage: vkctl pick <1-9|up|down|enter|esc>")
+			fmt.Fprintln(os.Stderr, "Usage: vkctl pick <1-9|tab|up|down|enter|esc>")
 			os.Exit(2)
 		}
 		method = ipc.MethodSessionPick
@@ -120,6 +120,8 @@ func main() {
 		method = ipc.MethodSessionDismissPending
 	case "reload", "reload-plugins":
 		method = ipc.MethodPluginReload
+	case "restart":
+		method = ipc.MethodDaemonRestart
 	case "quit", "exit":
 		method = ipc.MethodDaemonQuit
 	case "deeplink":
