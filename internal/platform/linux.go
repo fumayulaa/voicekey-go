@@ -955,3 +955,6 @@ var linuxHookActive atomic.Bool
 func IsHotkeyHookActive() bool {
 	return linuxHookActive.Load()
 }
+
+// IsProcessElevated reports false on Linux (Windows UIPI concept does not apply).
+func IsProcessElevated() bool { return false }

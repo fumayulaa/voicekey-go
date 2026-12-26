@@ -137,8 +137,11 @@ type persistedStats struct {
 }
 
 type writeMsg struct {
-	rec   UtteranceRecord
-	flush chan struct{}
+	rec        UtteranceRecord
+	flush      chan struct{}
+	clear      bool
+	clearStats bool
+	clearErr   chan error
 }
 
 // Store persists per-utterance logs (utterances.jsonl) and uncapped daily/provider/app
@@ -153,10 +156,11 @@ type Store struct {
 	history      []UtteranceRecord // chronological (oldest -> newest)
 	stats        persistedStats
 
+	sendMu          sync.RWMutex
+	closed          bool
 	writeCh         chan writeMsg
 	doneCh          chan struct{}
 	closeOnce       sync.Once
-	closed          atomic.Bool
 	droppedOrFailed atomic.Uint64
 }
 
@@ -200,7 +204,7 @@ func (s *Store) SetOptions(saveText bool, historyLimit int) {
 
 // Record enqueues one utterance record for asynchronous persistence. Never blocks.
 func (s *Store) Record(rec UtteranceRecord) {
-	if s == nil || s.closed.Load() {
+	if s == nil {
 		return
 	}
 	s.mu.RLock()
@@ -237,24 +241,36 @@ func (s *Store) Record(rec UtteranceRecord) {
 		rec.Text = ""
 	}
 
-	select {
-	case s.writeCh <- writeMsg{rec: rec}:
-	default:
-		s.droppedOrFailed.Add(1)
+	s.sendMu.RLock()
+	if !s.closed {
+		select {
+		case s.writeCh <- writeMsg{rec: rec}:
+		default:
+			s.droppedOrFailed.Add(1)
+		}
 	}
+	s.sendMu.RUnlock()
 }
 
 // Flush waits until all previously enqueued records have been processed and flushed.
 func (s *Store) Flush(ctx context.Context) error {
-	if s == nil || s.closed.Load() {
+	if s == nil {
 		return nil
 	}
 	ch := make(chan struct{})
+	s.sendMu.RLock()
+	if s.closed {
+		s.sendMu.RUnlock()
+		return nil
+	}
 	select {
 	case s.writeCh <- writeMsg{flush: ch}:
+		s.sendMu.RUnlock()
 	case <-s.doneCh:
+		s.sendMu.RUnlock()
 		return nil
 	case <-ctx.Done():
+		s.sendMu.RUnlock()
 		return ctx.Err()
 	}
 	select {
@@ -273,8 +289,10 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closeOnce.Do(func() {
-		s.closed.Store(true)
+		s.sendMu.Lock()
+		s.closed = true
 		close(s.writeCh)
+		s.sendMu.Unlock()
 		<-s.doneCh
 	})
 	return nil
@@ -285,6 +303,10 @@ func (s *Store) writerLoop() {
 	for msg := range s.writeCh {
 		if msg.flush != nil {
 			close(msg.flush)
+			continue
+		}
+		if msg.clear {
+			msg.clearErr <- s.clearOnWriter(msg.clearStats)
 			continue
 		}
 		if err := s.applyAndPersist(msg.rec); err != nil {
@@ -418,12 +440,33 @@ func (s *Store) Recent(limit int) []UtteranceRecord {
 }
 
 // Clear removes stored utterance history (and optionally all aggregated stats).
+// Routed through writerLoop so disk mutations never race with concurrent Record() calls.
 func (s *Store) Clear(clearStats bool) error {
 	if s == nil {
 		return nil
 	}
-	_ = s.Flush(context.Background())
+	errCh := make(chan error, 1)
+	s.sendMu.RLock()
+	if s.closed {
+		s.sendMu.RUnlock()
+		return s.clearOnWriter(clearStats)
+	}
+	select {
+	case s.writeCh <- writeMsg{clear: true, clearStats: clearStats, clearErr: errCh}:
+		s.sendMu.RUnlock()
+	case <-s.doneCh:
+		s.sendMu.RUnlock()
+		return s.clearOnWriter(clearStats)
+	}
+	select {
+	case err := <-errCh:
+		return err
+	case <-s.doneCh:
+		return nil
+	}
+}
 
+func (s *Store) clearOnWriter(clearStats bool) error {
 	s.mu.Lock()
 	s.history = nil
 	if clearStats {

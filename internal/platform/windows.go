@@ -468,6 +468,9 @@ func (b *windowsBackend) TypeText(text string) error {
 	if text == "" {
 		return nil
 	}
+	if IsTargetBlockedByUIPI() {
+		return errors.New("目标窗口以管理员权限运行（UIPI 隔离），请以管理员身份运行 VoiceKey")
+	}
 	units := utf16.Encode([]rune(text))
 	inputs := make([]winInput, 0, len(units)*2)
 	for _, u := range units {
@@ -499,6 +502,9 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
+	if IsTargetBlockedByUIPI() {
+		return errors.New("目标窗口以管理员权限运行（UIPI 隔离），请以管理员身份运行 VoiceKey")
+	}
 
 	leaseGen, writeSeq, err := b.clipLease.ExecutePasteLocked(
 		func(shouldSnapshot func(uint64) bool) ([]winClipboardEntry, uint64, error) {
@@ -514,15 +520,6 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 	)
 	if err != nil {
 		return err
-	}
-
-	if IsTargetBlockedByUIPI() {
-		_ = b.clipLease.CompleteRestore(leaseGen, writeSeq, func(expectedSeq uint64, orig []winClipboardEntry) error {
-			return runOnWinClipboardThread(func(hwnd uintptr) error {
-				return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
-			})
-		})
-		return errors.New("目标窗口以管理员权限运行（UIPI 隔离），请以管理员身份运行 VoiceKey")
 	}
 
 	// Brief settle pause so remote desktop / clipboard sync tools observe the updated
@@ -808,13 +805,15 @@ func IsTargetElevated() bool {
 	}
 	hProc, err := windows.OpenProcess(processQueryInfo, false, pid)
 	if err != nil {
-		return true
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 	}
 	defer windows.CloseHandle(hProc)
 	var tok windows.Token
-	r, _, _ := procOpenProcessToken.Call(uintptr(hProc), windows.TOKEN_QUERY, uintptr(unsafe.Pointer(&tok)))
+	r, _, openErr := procOpenProcessToken.Call(uintptr(hProc), windows.TOKEN_QUERY, uintptr(unsafe.Pointer(&tok)))
 	if r == 0 {
-		return false
+		// PROCESS_QUERY_LIMITED_INFORMATION succeeds on elevated targets from a Medium-IL
+		// process, while OpenProcessToken(TOKEN_QUERY) fails with ERROR_ACCESS_DENIED.
+		return errors.Is(openErr, windows.ERROR_ACCESS_DENIED)
 	}
 	defer tok.Close()
 	var elev uint32

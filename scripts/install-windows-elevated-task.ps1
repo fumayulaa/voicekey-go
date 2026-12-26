@@ -18,7 +18,7 @@ Start-Sleep -Milliseconds 300
 
 $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 if (-not $userId) { $userId = "$env:COMPUTERNAME\$env:USERNAME" }
-$action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory (Split-Path $ExePath)
+$action = New-ScheduledTaskAction -Execute $ExePath -Argument "--tray-only" -WorkingDirectory (Split-Path $ExePath)
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
 $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew

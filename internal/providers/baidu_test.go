@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,12 +126,19 @@ func TestBaiduHTTPStatusAndIncompleteStreamErrors(t *testing.T) {
 		p := NewBaiduProvider(t.TempDir())
 		p.BaseURL = srv.URL
 		onEv, getEv := collectEvents()
-		sess, err := p.StartSession(context.Background(), "b-down-500", onEv)
-		if err != nil {
-			t.Fatal(err)
+		sess, startErr := p.StartSession(context.Background(), "b-down-500", onEv)
+		var finalErr error
+		if startErr != nil {
+			// Fast downstream HTTP 500 can close the upload pipe before StartSession finishes writing startPkt.
+			finalErr = startErr
+		} else {
+			finalErr = sess.Finish(context.Background())
 		}
-		if err := sess.Finish(context.Background()); err == nil {
-			t.Fatal("expected Finish to fail on downstream HTTP 500")
+		if finalErr == nil {
+			t.Fatal("expected StartSession or Finish to fail on downstream HTTP 500")
+		}
+		if !strings.Contains(finalErr.Error(), "500") {
+			t.Fatalf("expected downstream HTTP 500 error, got: %v", finalErr)
 		}
 		for _, ev := range getEv() {
 			if ev.Type == vktypes.EventFinal {
