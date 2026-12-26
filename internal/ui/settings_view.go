@@ -72,10 +72,10 @@ type settingsPalette struct {
 	White      s.Color
 	TrackBg    s.Color
 
-	CardStyle      s."github.com/egoist/mygo/style"
-	PageTitleStyle s."github.com/egoist/mygo/style"
-	BodyStyle      s."github.com/egoist/mygo/style"
-	MutedStyle     s."github.com/egoist/mygo/style"
+	CardStyle      s.Attr
+	PageTitleStyle s.Attr
+	BodyStyle      s.Attr
+	MutedStyle     s.Attr
 }
 
 func resolveSettingsPalette(theme string) settingsPalette {
