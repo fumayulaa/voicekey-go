@@ -1004,7 +1004,7 @@ func renderAudio(state *SettingsState) {
 					}
 				})
 				for i, d := range mics {
-					if i >= 3 {
+					if i >= 6 {
 						break
 					}
 					dev := d

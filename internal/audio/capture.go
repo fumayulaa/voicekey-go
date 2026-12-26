@@ -352,7 +352,9 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 
 	c.sink = onFrame
 	preferredID := strings.TrimSpace(c.DeviceID)
-	if c.Backend == nil && preferredID != "" {
+	if strings.EqualFold(preferredID, "default") {
+		preferredID = ""
+	} else if c.Backend == nil && preferredID != "" {
 		if resolved, ok := ResolveMicrophone(preferredID); ok {
 			preferredID = resolved.ID
 		}

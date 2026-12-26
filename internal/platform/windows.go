@@ -468,7 +468,7 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 
 	// Guard against residual Alt / Shift / Win modifier states (e.g. immediately after
 	// releasing Right Alt hold-to-talk) turning Ctrl+V into Ctrl+Alt+V (Paste Special).
-	inputs := make([]winInput, 0, 8)
+	inputs := make([]winInput, 0, 10)
 	for _, modVK := range []uint16{0xA4, 0xA5, 0xA0, 0xA1, 0x5B, 0x5C} {
 		if isWinKeyPhysicallyDown(modVK) {
 			inputs = append(inputs, makeKeyInput(modVK, 0, keyeventfKeyUp))
@@ -694,7 +694,7 @@ func (b *windowsBackend) Caret() (CaretRect, bool) {
 	if ok, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&gui))); ok != 0 && gui.hwndCaret != 0 {
 		w := gui.rcCaret.right - gui.rcCaret.left
 		h := gui.rcCaret.bottom - gui.rcCaret.top
-		if w+h > 0 {
+		if w >= 0 && h >= 0 && w+h > 0 {
 			pt := winPoint{x: gui.rcCaret.left, y: gui.rcCaret.top}
 			if ok2, _, _ := procClientToScreen.Call(gui.hwndCaret, uintptr(unsafe.Pointer(&pt))); ok2 != 0 {
 				return CaretRect{

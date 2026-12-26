@@ -28,6 +28,7 @@ const (
 var (
 	dataDirMu       sync.RWMutex
 	dataDirOverride string
+	settingsSaveMu  sync.Mutex
 )
 
 // SetDataDir overrides the default cross-platform VoiceKey data directory.
@@ -120,7 +121,7 @@ type Settings struct {
 	Mic                      string          `json:"mic"`
 	Multi                    []string        `json:"multi"`
 	PickPanelStart           string          `json:"pickPanelStart,omitempty"`
-	PickPanelLastExpanded    bool            `json:"pickPanelLastExpanded,omitempty"`
+	PickPanelLastExpanded    bool            `json:"pickPanelLastExpanded"`
 	LastPick                 *string         `json:"lastPick"`
 	PickCounts               map[string]int  `json:"pickCounts"`
 	SoundEnabled             bool            `json:"soundEnabled"`
@@ -137,7 +138,7 @@ type Settings struct {
 	HistoryEnabled           bool            `json:"historyEnabled"`
 	HistoryLimit             int             `json:"historyLimit,omitempty"`
 	StripPunctuation         bool            `json:"stripPunctuation"`
-	AddTrailingSpace         bool            `json:"addTrailingSpace,omitempty"`
+	AddTrailingSpace         bool            `json:"addTrailingSpace"`
 	ForcePasteWithoutTarget  bool            `json:"forcePasteWithoutTarget"`
 	RoutingGroups            []RoutingGroup  `json:"routingGroups,omitempty"`
 }
@@ -294,6 +295,8 @@ func SaveSettings(dir string, s Settings) error {
 		dir = DataDir()
 	}
 	s.Sanitize()
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
 	path := filepath.Join(dir, "settings.json")
 
 	merged := make(map[string]json.RawMessage)
@@ -326,9 +329,14 @@ func WriteJSONAtomic(path string, v any, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if _, err := f.Write(b); err != nil {

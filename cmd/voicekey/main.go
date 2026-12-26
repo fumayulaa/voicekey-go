@@ -1185,10 +1185,19 @@ func runDesktopApp(args []string) error {
 			meterMu.Unlock()
 
 			go func() {
+				meterMu.Lock()
+				stale := meterCap != mc || ctl.IsRecording() || ctl.Mode() != controller.ModeIdle
+				meterMu.Unlock()
+				if stale {
+					return
+				}
 				var lastUI time.Time
 				if err := mc.Start(appCtx, func(_ []int16, lvl float32) {
 					if ctl.IsRecording() || ctl.Mode() != controller.ModeIdle {
-						stopMeter()
+						go func() {
+							stopMeter()
+							_ = mc.Stop()
+						}()
 						return
 					}
 					if time.Since(lastUI) >= 45*time.Millisecond && settingsWin != nil {
@@ -1554,10 +1563,27 @@ func runDesktopApp(args []string) error {
 			}
 		}()
 
+		type replayReq struct {
+			code uint32
+			down bool
+		}
+		replayCh := make(chan replayReq, 64)
+		go func() {
+			for {
+				select {
+				case <-appCtx.Done():
+					return
+				case req := <-replayCh:
+					_ = backend.InjectKey(req.code, req.down)
+				}
+			}
+		}()
+
 		hm = platform.NewHotkeyMachine(runtime.GOOS == "windows", func(code uint32, down bool) {
-			go func() {
-				_ = backend.InjectKey(code, down)
-			}()
+			select {
+			case replayCh <- replayReq{code: code, down: down}:
+			default:
+			}
 		}, func(ev platform.HotEvent) {
 			select {
 			case hotEventCh <- ev:

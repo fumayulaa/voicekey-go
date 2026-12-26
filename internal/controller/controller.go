@@ -1798,6 +1798,13 @@ func (c *Controller) ChooseCandidate(ctx context.Context, idx int) error {
 		}
 		if text != "" {
 			if err := pasteOrTypeText(ctx, backend, text); err != nil {
+				c.mu.Lock()
+				if c.gen == gen {
+					c.pendingText = text
+				}
+				c.mu.Unlock()
+				c.finishToIdleKeepHud(gen)
+				c.emitHudExplicit(0, text, "粘贴目标受限，可点击确认提交重试", false)
 				return err
 			}
 		}
@@ -1832,6 +1839,7 @@ func (c *Controller) CancelSession() {
 	c.sessionCn = nil
 	slots := c.sessions
 	c.sessions = nil
+	c.rows = nil
 	if c.typer != nil {
 		c.typer.Finish()
 		c.typer = nil
@@ -1883,6 +1891,7 @@ func (c *Controller) finishToIdleKeepHud(gen uint64) {
 	c.audioQ = nil
 	slots := c.sessions
 	c.sessions = nil
+	c.rows = nil
 	if c.sessionCn != nil {
 		c.sessionCn()
 		c.sessionCn = nil

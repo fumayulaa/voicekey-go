@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/fumayulaa/voicekey-go/internal/jev"
@@ -106,5 +107,36 @@ func TestResolvePlatformDataDir(t *testing.T) {
 	}
 	if got := ResolvePlatformDataDir("windows"); got == "" {
 		t.Fatal("empty windows data dir")
+	}
+}
+
+func TestSaveSettingsPreservesExtendedKeysAndBooleanFalseToggle(t *testing.T) {
+	dir := t.TempDir()
+	raw := []byte(`{"channel":"all","addTrailingSpace":true,"pickPanelLastExpanded":true,"llm":{"enabled":true,"model":"gpt-4o-mini"}}`)
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AddTrailingSpace || !cfg.PickPanelLastExpanded {
+		t.Fatal("expected initial true booleans")
+	}
+	cfg.AddTrailingSpace = false
+	cfg.PickPanelLastExpanded = false
+	if err := SaveSettings(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := LoadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.AddTrailingSpace || cfg2.PickPanelLastExpanded {
+		t.Fatalf("expected false booleans persisted after toggle-off, got addTrailing=%v expanded=%v", cfg2.AddTrailingSpace, cfg2.PickPanelLastExpanded)
+	}
+	afterRaw, _ := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if !strings.Contains(string(afterRaw), `"gpt-4o-mini"`) {
+		t.Fatalf("expected extended llm JSON key preserved, got: %s", string(afterRaw))
 	}
 }

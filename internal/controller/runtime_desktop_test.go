@@ -195,3 +195,49 @@ func TestDesktopRuntimeFixes_HudContinuity_TapRelease_MicError_And_PickLifecycle
 		}
 	}
 }
+
+func TestModePickPasteFailureStillExitsPickMode(t *testing.T) {
+	cap := audio.NewFakeCapture()
+	bk := newMockDesktopBackend()
+	bk.failPaste = true
+	bk.failType = true
+	p1 := newMockStreamProv("doubao", "豆包", "测试粘贴失败兜底")
+	p2 := newMockStreamProv("qwen", "千问", "测试粘贴失败兜底二")
+
+	var lastPick PickSnapshot
+	ctl := NewController(Config{
+		Backend:   bk,
+		Capture:   cap,
+		Providers: []vktypes.Provider{p1, p2},
+		Settings: Settings{
+			ActiveChannel: "all",
+			MultiChannels: []string{"doubao", "qwen"},
+		},
+		Callbacks: Callbacks{
+			OnPick: func(s PickSnapshot) { lastPick = s },
+		},
+	})
+	defer ctl.Shutdown()
+
+	ctx := context.Background()
+	if err := ctl.StartRecording(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = ctl.StopRecording(ctx)
+	p1.emitFinal("测试粘贴失败兜底")
+	p2.emitFinal("测试粘贴失败兜底二")
+
+	err := ctl.ChooseCandidate(ctx, 0)
+	if err == nil {
+		t.Fatal("expected paste/type error")
+	}
+	if ctl.Mode() != ModeIdle {
+		t.Fatalf("expected ModeIdle after failed paste in ChooseCandidate, got %v", ctl.Mode())
+	}
+	if len(lastPick.Rows) != 0 {
+		t.Fatalf("expected PickSnapshot.Rows cleared on paste error fallback, got %d", len(lastPick.Rows))
+	}
+	if ctl.PendingTranscript() != "测试粘贴失败兜底" {
+		t.Fatalf("expected dictated text preserved in PendingTranscript, got %q", ctl.PendingTranscript())
+	}
+}

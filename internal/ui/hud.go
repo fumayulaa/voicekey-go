@@ -123,6 +123,9 @@ func PositionHudWindow(w *mygo.Window) {
 	}
 	x := wa.X + (wa.Width-HudWidth)/2
 	y := wa.Y + wa.Height - HudHeight - 28
+	if x < wa.X+8 {
+		x = wa.X + 8
+	}
 	if y < wa.Y+8 {
 		y = wa.Y + 8
 	}
