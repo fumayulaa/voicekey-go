@@ -107,6 +107,13 @@ type RoutingGroup struct {
 	Channels []string `json:"channels"`
 }
 
+// FocusChangeAction values control behavior when target focus or cursor changes mid-dictation.
+const (
+	FocusChangeConfirm = "confirm" // Hold text in HUD for secondary confirmation (default)
+	FocusChangeDiscard = "discard" // Discard uninjected text silently without blocking next session
+	FocusChangePaste   = "paste"   // Paste directly into current window without secondary confirmation
+)
+
 // Settings is 100% camelCase JSON compatible with app/src-tauri/src/settings.rs
 // and preserves extended desktop fields across round-trip saves.
 type Settings struct {
@@ -141,6 +148,7 @@ type Settings struct {
 	StripPunctuation         bool            `json:"stripPunctuation"`
 	AddTrailingSpace         bool            `json:"addTrailingSpace"`
 	ForcePasteWithoutTarget  bool            `json:"forcePasteWithoutTarget"`
+	FocusChangeAction        string          `json:"focusChangeAction,omitempty"`
 	RoutingGroups            []RoutingGroup  `json:"routingGroups,omitempty"`
 }
 
@@ -174,7 +182,8 @@ func DefaultSettings() Settings {
 		LowerSystemVolumePercent: LowerSystemVolumePercentDefault,
 		Onboarded:                false,
 		Jev:                      jev.DefaultConfig(),
-		HistoryLimit:             20,
+		HistoryLimit:             200,
+		FocusChangeAction:        FocusChangeConfirm,
 	}
 }
 
@@ -218,7 +227,15 @@ func (s *Settings) Sanitize() {
 		s.Multi = []string{"doubao", "wetype", "qwen", "baidu", "sogou", "iflytek", "chatterfly"}
 	}
 	if s.HistoryLimit <= 0 {
-		s.HistoryLimit = 20
+		s.HistoryLimit = 200
+	}
+	switch strings.ToLower(strings.TrimSpace(s.FocusChangeAction)) {
+	case FocusChangeDiscard:
+		s.FocusChangeAction = FocusChangeDiscard
+	case FocusChangePaste:
+		s.FocusChangeAction = FocusChangePaste
+	default:
+		s.FocusChangeAction = FocusChangeConfirm
 	}
 }
 

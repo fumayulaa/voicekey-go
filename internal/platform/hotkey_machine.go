@@ -234,19 +234,22 @@ func NormalizeWinLLKey(vkCode, scanCode, flags uint32) (normVK uint32, ignore bo
 	if (vkCode == 0xA2 || vkCode == 0x11) && (scanCode == 0x21D || (scanCode&0xFF00) == 0x0200) {
 		return vkCode, true
 	}
+	// Remote desktop / software KVM tools (e.g. lan-mouse, CrossDesk, RDP) sometimes omit
+	// LLKHF_EXTENDED while preserving the 0xE0 extended prefix in scanCode (0xE01D / 0xE038).
+	isExt := (flags&llkhfExtended) != 0 || (scanCode&0xFF00) == 0xE000
 	switch vkCode {
 	case 0x11: // VK_CONTROL
-		if flags&llkhfExtended != 0 {
+		if isExt {
 			return 0xA3, false // Right Ctrl
 		}
 		return 0xA2, false // Left Ctrl
 	case 0x12: // VK_MENU (Alt)
-		if flags&llkhfExtended != 0 {
+		if isExt {
 			return 0xA5, false // Right Alt
 		}
 		return 0xA4, false // Left Alt
 	case 0x10: // VK_SHIFT
-		if (scanCode&0xFF) == 0x36 || flags&llkhfExtended != 0 {
+		if (scanCode&0xFF) == 0x36 || isExt {
 			return 0xA1, false // Right Shift
 		}
 		return 0xA0, false // Left Shift
@@ -265,8 +268,9 @@ type HotkeyMachine struct {
 	onNavigate   func()
 	nowFn        func() time.Time
 	scheduleFn   func(d time.Duration, fn func())
-	picking      atomic.Bool
-	recording    atomic.Bool
+	picking       atomic.Bool
+	sessionActive atomic.Bool
+	recording     atomic.Bool
 	recordHold   atomic.Bool
 	paused       atomic.Bool
 	downCode     uint32
@@ -276,6 +280,7 @@ type HotkeyMachine struct {
 	hasSwallowed bool
 	pressedAt    time.Time
 	cancelled    bool
+	escCancelled bool
 	active       bool
 	gen          uint64
 	heldSwallow  bool
@@ -290,8 +295,9 @@ type HotkeyMachine struct {
 	heldMods    []uint32
 	heldKey     uint32
 	hasHeldKey  bool
-	chordOn     bool
-	chordActive bool
+	chordOn        bool
+	chordActive    bool
+	chordCancelled bool
 }
 
 type recKey struct {
@@ -328,8 +334,10 @@ func (m *HotkeyMachine) SetConfig(cfg HotkeyConfig) {
 	m.hasDown = false
 	m.portalHold = false
 	m.active = false
+	m.escCancelled = false
 	m.chordOn = false
 	m.chordActive = false
+	m.chordCancelled = false
 	m.heldSwallow = false
 	m.gen++
 	m.mu.Unlock()
@@ -337,6 +345,10 @@ func (m *HotkeyMachine) SetConfig(cfg HotkeyConfig) {
 
 // SetPicking enables/disables interception of navigation/digit/Enter/Esc keys.
 func (m *HotkeyMachine) SetPicking(v bool) { m.picking.Store(v) }
+
+// SetSessionActive notifies the hotkey machine that a dictation, processing, compare,
+// or pending-confirm session is active so Esc is swallowed and force-cancels immediately.
+func (m *HotkeyMachine) SetSessionActive(v bool) { m.sessionActive.Store(v) }
 
 // SetRecording puts the machine into shortcut recording mode.
 func (m *HotkeyMachine) SetRecording(recording, isHold bool) {
@@ -463,6 +475,7 @@ func (m *HotkeyMachine) handleLocked(
 			m.portalHold = true
 			m.pressedAt = m.nowFn()
 			m.cancelled = false
+			m.escCancelled = false
 			m.gen++
 			gen := m.gen
 			emit(HotEvent{Kind: HotPress})
@@ -483,7 +496,10 @@ func (m *HotkeyMachine) handleLocked(
 		if m.portalHold {
 			m.portalHold = false
 			m.gen++
-			if m.active {
+			if m.escCancelled {
+				m.escCancelled = false
+				m.active = false
+			} else if m.active {
 				m.active = false
 				emit(HotEvent{Kind: HotRelease})
 			} else {
@@ -491,6 +507,33 @@ func (m *HotkeyMachine) handleLocked(
 			}
 		}
 		return true
+	}
+
+	// Esc force-cancel intercept: runs BEFORE chord/hold handling so pressing Esc while
+	// speaking (Hold, PortalHold, Chord, Tap) or processing immediately cancels the session,
+	// swallows Esc (both KeyDown and paired KeyUp), and prevents a still-held key from
+	// restarting or emitting a stale HotRelease when later released.
+	if e.Kind == KeyDown && LookupSpecial(e.Code) == SpecialEscape {
+		escActive := m.hasDown || m.active || m.portalHold || m.chordOn || m.chordActive || m.sessionActive.Load()
+		if escActive {
+			m.swallowed = e.Code
+			m.hasSwallowed = true
+			if !e.Repeat {
+				if m.hasDown || m.active || m.portalHold {
+					m.cancelled = true
+					m.escCancelled = true
+					m.active = false
+					m.gen++
+				}
+				if m.chordOn || m.chordActive {
+					m.chordCancelled = true
+					m.chordActive = false
+					m.gen++
+				}
+				emit(HotEvent{Kind: HotEscape})
+			}
+			return true
+		}
 	}
 
 	if m.cfg.Chord != nil {
@@ -551,6 +594,7 @@ func (m *HotkeyMachine) handleLocked(
 			m.hasDown = true
 			m.pressedAt = m.nowFn()
 			m.cancelled = false
+			m.escCancelled = false
 			m.tapped = false
 			m.gen++
 			gen := m.gen
@@ -582,7 +626,10 @@ func (m *HotkeyMachine) handleLocked(
 		m.gen++
 		swallowed := m.heldSwallow
 		m.heldSwallow = false
-		if m.active {
+		if m.escCancelled {
+			m.escCancelled = false
+			m.active = false
+		} else if m.active {
 			m.active = false
 			emit(HotEvent{Kind: HotRelease})
 		} else if hasTap && e.Code == tapCode && !m.cancelled && m.nowFn().Sub(m.pressedAt) < TapThreshold {
@@ -645,8 +692,11 @@ func (m *HotkeyMachine) handleChordLocked(
 		}
 	}
 
+	if !exact && !kept {
+		m.chordCancelled = false
+	}
 	starts := !c.HasK || (e.Kind == KeyDown && e.Code == c.Key && !e.Repeat)
-	if !m.chordOn && exact && starts {
+	if !m.chordOn && !m.chordCancelled && exact && starts {
 		if m.hasDown && !m.active {
 			m.cancelPendingLocked(emit, replay)
 		}
@@ -656,7 +706,7 @@ func (m *HotkeyMachine) handleChordLocked(
 		emit(HotEvent{Kind: HotPress})
 		m.scheduleFn(TapThreshold, func() {
 			m.mu.Lock()
-			fire := m.gen == gen && m.chordOn
+			fire := m.gen == gen && m.chordOn && !m.chordCancelled
 			if fire {
 				m.chordActive = true
 			}
@@ -667,13 +717,16 @@ func (m *HotkeyMachine) handleChordLocked(
 		})
 	} else if m.chordOn {
 		ok := exact
-		if m.chordActive {
+		if m.chordActive || m.chordCancelled {
 			ok = kept
 		}
 		if !ok {
 			m.chordOn = false
 			m.gen++
-			if m.chordActive {
+			if m.chordCancelled {
+				m.chordCancelled = false
+				m.chordActive = false
+			} else if m.chordActive {
 				m.chordActive = false
 				emit(HotEvent{Kind: HotRelease})
 			} else {
@@ -760,7 +813,7 @@ func (m *HotkeyMachine) handleRecordHoldLocked(e KeyEvent) bool {
 		if e.Repeat {
 			return true
 		}
-		if len(m.recHeld) == 0 && LookupSpecial(e.Code) == SpecialEscape {
+		if LookupSpecial(e.Code) == SpecialEscape {
 			m.recording.Store(false)
 			m.recHeld = nil
 			m.recPeak = nil

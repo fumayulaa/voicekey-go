@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -272,11 +273,15 @@ func winLLKeyboardProc(code int32, wParam, lParam uintptr) uintptr {
 			pressed := msg == wmKeyDown || msg == wmSysKeyDown
 			_, _, isMod := LookupModifier(vk)
 
+			const llkhfInjected uint32 = 0x10
+			isInjected := (k.flags & llkhfInjected) != 0
 			winHookMu.Lock()
-			if !isMod && pressed {
-				// Resync modifier table against physical state so UAC / Win+L desktop switches never leave stuck modifiers.
+			if pressed && !isInjected {
+				// Resync modifier table against physical state (including on modifier presses) so UAC /
+				// elevated-window switches never leave stale modifiers stuck. Skip when LLKHF_INJECTED
+				// is set so remote desktop / software KVM injected modifiers are not cleared prematurely.
 				for _, mvk := range []uint16{0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C} {
-					if winKeyDown[mvk] && !isWinKeyPhysicallyDown(mvk) {
+					if uint32(mvk) != vk && winKeyDown[mvk] && !isWinKeyPhysicallyDown(mvk) {
 						winKeyDown[mvk] = false
 					}
 				}
@@ -471,7 +476,13 @@ func (b *windowsBackend) TypeText(text string) error {
 			makeKeyInput(0, u, keyeventfUnicode|keyeventfKeyUp),
 		)
 	}
-	return sendWinInputs(inputs)
+	if err := sendWinInputs(inputs); err != nil {
+		if IsTargetBlockedByUIPI() {
+			return errors.New("目标窗口以管理员权限运行（UIPI 隔离），请以管理员身份运行 VoiceKey")
+		}
+		return err
+	}
+	return nil
 }
 
 func winClipboardSeq() uint64 {
@@ -505,11 +516,27 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 		return err
 	}
 
+	if IsTargetBlockedByUIPI() {
+		_ = b.clipLease.CompleteRestore(leaseGen, writeSeq, func(expectedSeq uint64, orig []winClipboardEntry) error {
+			return runOnWinClipboardThread(func(hwnd uintptr) error {
+				return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
+			})
+		})
+		return errors.New("目标窗口以管理员权限运行（UIPI 隔离），请以管理员身份运行 VoiceKey")
+	}
+
+	// Brief settle pause so remote desktop / clipboard sync tools observe the updated
+	// clipboard sequence before Ctrl+V is injected.
+	time.Sleep(15 * time.Millisecond)
+
 	// Guard against residual Alt / Shift / Win modifier states (e.g. immediately after
-	// releasing Right Alt hold-to-talk) turning Ctrl+V into Ctrl+Alt+V (Paste Special).
-	inputs := make([]winInput, 0, 10)
+	// releasing Right Alt hold-to-talk, including remote-injected states) turning Ctrl+V into Ctrl+Alt+V.
+	winHookMu.Lock()
+	downSnap := winKeyDown
+	winHookMu.Unlock()
+	inputs := make([]winInput, 0, 12)
 	for _, modVK := range []uint16{0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1, 0x5B, 0x5C} {
-		if isWinKeyPhysicallyDown(modVK) {
+		if isWinKeyPhysicallyDown(modVK) || downSnap[modVK] {
 			inputs = append(inputs, makeKeyInput(modVK, 0, keyeventfKeyUp))
 		}
 	}
@@ -526,6 +553,9 @@ func (b *windowsBackend) PasteText(ctx context.Context, text string) error {
 				return winRestoreClipboardSnapshotIfSeq(hwnd, expectedSeq, orig)
 			})
 		})
+		if IsTargetBlockedByUIPI() {
+			return errors.New("目标窗口以管理员权限运行（UIPI 隔离），请以管理员身份运行 VoiceKey")
+		}
 		return sendErr
 	}
 
@@ -750,6 +780,20 @@ func (b *windowsBackend) Caret() (CaretRect, bool) {
 }
 
 func (b *windowsBackend) Volume() VolumeBackend { return b.vol }
+
+// IsProcessElevated reports whether the current VoiceKey process holds an elevated (Admin) token.
+func IsProcessElevated() bool {
+	tok := windows.GetCurrentProcessToken()
+	var elev uint32
+	var retLen uint32
+	r, _, _ := procGetTokenInformation.Call(uintptr(tok), tokenElevation, uintptr(unsafe.Pointer(&elev)), unsafe.Sizeof(elev), uintptr(unsafe.Pointer(&retLen)))
+	return r != 0 && elev != 0
+}
+
+// IsTargetBlockedByUIPI reports true when VoiceKey is non-elevated and the foreground window is elevated.
+func IsTargetBlockedByUIPI() bool {
+	return !IsProcessElevated() && IsTargetElevated()
+}
 
 // IsTargetElevated checks whether the foreground window belongs to an elevated process (UIPI).
 func IsTargetElevated() bool {

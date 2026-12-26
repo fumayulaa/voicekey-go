@@ -349,6 +349,12 @@ func TestV107WinLLNormalizeExtendedModifiersAndAltGrSyntheticCtrlImmunity(t *tes
 	if _, ign := NormalizeWinLLKey(0xA2, 0x21D, 0x00); !ign {
 		t.Fatal("expected synthetic AltGr Left Ctrl (scanCode 0x21D) to be ignored")
 	}
+	if vk, ign := NormalizeWinLLKey(0x11, 0xE01D, 0x00); ign || vk != 0xA3 {
+		t.Fatalf("expected remote 0xE01D VK_CONTROL without LLKHF_EXTENDED -> 0xA3, got 0x%X ign=%v", vk, ign)
+	}
+	if vk, ign := NormalizeWinLLKey(0x12, 0xE038, 0x00); ign || vk != 0xA5 {
+		t.Fatalf("expected remote 0xE038 VK_MENU without LLKHF_EXTENDED -> 0xA5, got 0x%X ign=%v", vk, ign)
+	}
 
 	// Releasing an unrelated modifier (KeyModifierUp) while Hold key is pressed must NOT cancel pending LongPress!
 	var events []HotEvent

@@ -28,7 +28,7 @@ func main() {
 
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|tab|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|reload|restart|quit|deeplink URL>")
+		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|tab|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|stats [--period today|7d|30d|all]|history [--limit N]|history-clear [--all]|reload|restart|quit|deeplink URL>")
 		os.Exit(2)
 	}
 
@@ -118,6 +118,39 @@ func main() {
 		method = ipc.MethodSessionCommitPending
 	case "dismiss-pending":
 		method = ipc.MethodSessionDismissPending
+	case "stats":
+		p := ipc.StatsSummaryParams{Period: "7d"}
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--period" && i+1 < len(args) {
+				p.Period = args[i+1]
+				i++
+			} else if !strings.HasPrefix(args[i], "-") {
+				p.Period = args[i]
+			}
+		}
+		method = ipc.MethodStatsSummary
+		params = p
+	case "history":
+		p := ipc.HistoryListParams{Limit: 30}
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--limit" && i+1 < len(args) {
+				if v, err := strconv.Atoi(args[i+1]); err == nil && v > 0 {
+					p.Limit = v
+				}
+				i++
+			}
+		}
+		method = ipc.MethodHistoryList
+		params = p
+	case "history-clear":
+		p := ipc.HistoryClearParams{}
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--all" {
+				p.ClearStats = true
+			}
+		}
+		method = ipc.MethodHistoryClear
+		params = p
 	case "reload", "reload-plugins":
 		method = ipc.MethodPluginReload
 	case "restart":
