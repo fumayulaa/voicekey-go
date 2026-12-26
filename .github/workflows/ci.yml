@@ -27,7 +27,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
             -o /tmp/mock-ws-asr.wasm ./examples/plugins/mock-ws-asr
 
-      - name: Cross-Build All 6 Desktop Targets & Doctor Smoke Test
+      - name: Cross-Build 3 Common Desktop Targets (darwin/arm64, windows/amd64, linux/amd64) & Doctor Smoke Test
         run: |
           chmod +x scripts/build-all.sh scripts/package-linux.sh
           ./scripts/build-all.sh

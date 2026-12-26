@@ -12,6 +12,7 @@ import (
 	"github.com/fumayulaa/voicekey-go/internal/audio"
 	"github.com/fumayulaa/voicekey-go/internal/controller"
 	"github.com/fumayulaa/voicekey-go/internal/platform"
+	"github.com/fumayulaa/voicekey-go/internal/settings"
 	"github.com/fumayulaa/voicekey-go/internal/vktypes"
 )
 
@@ -354,6 +355,32 @@ func SettingsWindowOptions() mygo.WindowOptions {
 	}
 }
 
+// pickAccountCookie validates the raw WebView cookie header against the
+// account's login spec and returns only the required cookies. ok is false when
+// the account has a known login spec whose mandatory cookies are absent, so a
+// webview session that merely carries some non-login cookie is never mistaken
+// for a completed login.
+func pickAccountCookie(accID, raw string) (cookie string, ok bool) {
+	var spec *settings.LoginSpec
+	switch accID {
+	case settings.QwenAppLogin.ID:
+		spec = &settings.QwenAppLogin
+	case settings.BageshuoLogin.ID:
+		spec = &settings.BageshuoLogin
+	}
+	if spec != nil {
+		picked, err := spec.Pick(raw)
+		if err != nil || picked == "" {
+			return "", false
+		}
+		return picked, true
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", false
+	}
+	return raw, true
+}
+
 // PollAccountCookies polls mygo.Cookies.List for HttpOnly cookies matching acc.Domain.
 // Call from a background goroutine after opening a WebView login window.
 func PollAccountCookies(acc *AccountState, stop <-chan struct{}, interval time.Duration) {
@@ -374,20 +401,18 @@ func PollAccountCookies(acc *AccountState, stop <-chan struct{}, interval time.D
 			if err != nil || len(cookies) == 0 {
 				continue
 			}
-			hasHTTPOnly := false
 			parts := make([]string, 0, len(cookies))
 			for _, c := range cookies {
-				if c.HTTPOnly {
-					hasHTTPOnly = true
-				}
 				parts = append(parts, c.Name+"="+c.Value)
 			}
-			if hasHTTPOnly || len(parts) > 0 {
-				acc.Cookie.Set(strings.Join(parts, "; "))
-				acc.LoggedIn.Set(true)
-				acc.Status.Set("已通过 WebView 同步 Cookie")
-				return
+			cookie, ok := pickAccountCookie(acc.ID, strings.Join(parts, "; "))
+			if !ok {
+				continue
 			}
+			acc.Cookie.Set(cookie)
+			acc.LoggedIn.Set(true)
+			acc.Status.Set("已通过 WebView 同步 Cookie")
+			return
 		}
 	}
 }

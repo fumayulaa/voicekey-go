@@ -14,31 +14,10 @@ mkdir -p "$OUT_DIR"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-echo "==> Building universal/native macOS binaries (CGO_ENABLED=0)..."
+echo "==> Building macOS arm64 binaries (CGO_ENABLED=0)..."
 export CGO_ENABLED=0
-LIPO_BIN=""
-if command -v lipo >/dev/null 2>&1; then
-  LIPO_BIN="lipo"
-elif command -v llvm-lipo >/dev/null 2>&1; then
-  LIPO_BIN="llvm-lipo"
-elif command -v llvm-lipo-18 >/dev/null 2>&1; then
-  LIPO_BIN="llvm-lipo-18"
-fi
-
-if [[ -n "$LIPO_BIN" ]]; then
-  GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/voicekey-arm64" ./cmd/voicekey
-  GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/voicekey-amd64" ./cmd/voicekey
-  "$LIPO_BIN" -create -output "$APP_DIR/Contents/MacOS/VoiceKey" "$OUT_DIR/voicekey-arm64" "$OUT_DIR/voicekey-amd64"
-  rm -f "$OUT_DIR/voicekey-arm64" "$OUT_DIR/voicekey-amd64"
-
-  GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/vkctl-arm64" ./cmd/vkctl
-  GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/vkctl-amd64" ./cmd/vkctl
-  "$LIPO_BIN" -create -output "$APP_DIR/Contents/MacOS/vkctl" "$OUT_DIR/vkctl-arm64" "$OUT_DIR/vkctl-amd64"
-  rm -f "$OUT_DIR/vkctl-arm64" "$OUT_DIR/vkctl-amd64"
-else
-  GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$APP_DIR/Contents/MacOS/VoiceKey" ./cmd/voicekey
-  GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$APP_DIR/Contents/MacOS/vkctl" ./cmd/vkctl
-fi
+GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$APP_DIR/Contents/MacOS/VoiceKey" ./cmd/voicekey
+GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$APP_DIR/Contents/MacOS/vkctl" ./cmd/vkctl
 chmod +x "$APP_DIR/Contents/MacOS/VoiceKey" "$APP_DIR/Contents/MacOS/vkctl"
 
 cp -f "$ROOT/assets/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"

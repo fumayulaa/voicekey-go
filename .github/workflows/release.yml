@@ -18,7 +18,7 @@ jobs:
         with:
           go-version: '1.27.3'
           cache: true
-      - name: Build 6-Platform Archives & Debian Packages
+      - name: Build 3 Common-Platform Archives & Debian Package (darwin/arm64, windows/amd64, linux/amd64)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           VERSION="${VERSION:-1.0.6}"
@@ -42,11 +42,11 @@ jobs:
         with:
           go-version: '1.27.3'
           cache: true
-      - name: Install Universal Mach-O & DMG Packaging Tools
+      - name: Install DMG Packaging Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq llvm genisoimage
-      - name: Package Universal VoiceKey.app & DMG
+          sudo apt-get install -y -qq genisoimage
+      - name: Package VoiceKey.app & DMG (darwin/arm64)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           VERSION="${VERSION:-1.0.6}"

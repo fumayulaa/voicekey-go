@@ -162,6 +162,7 @@ func (p *BaiduProvider) Manifest() vktypes.PluginManifest {
 			LeadSilenceMS:  200,
 			OpusApp:        vktypes.OpusAppAudio,
 			Bitrate:        32000,
+			Complexity:     10,
 			VBR:            false,
 			NeedFinalRange: true,
 		},

@@ -12,11 +12,8 @@ export CGO_ENABLED=0
 
 TARGETS=(
   "darwin/arm64"
-  "darwin/amd64"
   "linux/amd64"
-  "linux/arm64"
   "windows/amd64"
-  "windows/arm64"
 )
 
 for target in "${TARGETS[@]}"; do

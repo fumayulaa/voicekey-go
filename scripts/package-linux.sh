@@ -7,7 +7,7 @@ cd "$ROOT"
 VERSION="${VERSION:-1.0.4}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 
-for ARCH in amd64 arm64; do
+for ARCH in amd64; do
   BIN_DIR="$OUT_DIR/linux-${ARCH}"
   if [[ ! -f "$BIN_DIR/voicekey" ]]; then
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/voicekey" ./cmd/voicekey
