@@ -14,26 +14,30 @@ import (
 )
 
 const (
-	HudWidth            = 680
-	HudHeight           = 120
-	HudCornerRadius     = 23
-	HudStreamWindowRune = 23
+	HudWidth            = 540
+	HudHeight           = 88
+	HudCornerRadius     = 20
+	HudStreamWindowRune = 22
 )
 
 var (
-	waveCyan      = s.Hex("#22c3ff")
-	waveViolet    = s.Hex("#7b5cff")
-	waveMagenta   = s.Hex("#ff3d8b")
-	hudBgColor    = s.Hex("#11131a")
-	hudWaveWellBg = s.Hex("#171a24")
-	hudBorder     = s.Hex("#2b3042")
-	hudTextMain   = s.Hex("#f4f6fb")
-	hudTextMute   = s.Hex("#98a2b3")
-	hudErrColor   = s.Hex("#ff5c72")
-	hudWarnColor  = s.Hex("#ffb547")
-	hudBtnBg      = s.Hex("#273252")
-	hudBtnMuted   = s.Hex("#1d2130")
-	hudPillBg     = s.Hex("#1e2436")
+	waveCyan       = s.Hex("#38bdf8")
+	waveViolet     = s.Hex("#6366f1")
+	waveMagenta    = s.Hex("#ec4899")
+	hudBgColor     = s.Hex("#11131a")
+	hudWaveWellBg  = s.Hex("#171b26")
+	hudBorder      = s.Hex("#282e40")
+	hudTextMain    = s.Hex("#f4f6fb")
+	hudTextMute    = s.Hex("#a3adc2")
+	hudErrColor    = s.Hex("#f87171")
+	hudWarnColor   = s.Hex("#fbbf24")
+	hudAccentBg    = s.Hex("#4f46e5")
+	hudAccentHover = s.Hex("#4338ca")
+	hudBtnMuted    = s.Hex("#1e2333")
+	hudBtnHover    = s.Hex("#282f45")
+	hudBtnTextMute = s.Hex("#d1d5db")
+	hudPillBg      = s.Hex("#1b2030")
+	hudPillText    = s.Hex("#93c5fd")
 )
 
 // HudState holds reactive signals driving the floating HUD pill.
@@ -111,7 +115,7 @@ func activeDisplay() mygo.Display {
 	return mygo.Screen.PrimaryDisplay()
 }
 
-// PositionHudWindow places the 680x120 HUD pill near the bottom-center of the active display's work area.
+// PositionHudWindow places the compact 540x88 HUD pill near the bottom-center of the active display's work area.
 func PositionHudWindow(w *mygo.Window) {
 	if w == nil {
 		return
@@ -157,9 +161,9 @@ func HudWindowOptions() mygo.WindowOptions {
 	}
 }
 
-// HudView renders the 680x120 pill with a custom 60fps 3-wave gradient Painter
-// (#22c3ff -> #7b5cff -> #ff3d8b), live streaming transcript preview with tail-windowing,
-// engine/mode pill badge, and non-activating click/keyboard confirmation controls on focus change.
+// HudView renders the compact 540x88 pill with a custom 60fps 3-wave gradient Painter,
+// live streaming transcript preview with tail-windowing, engine/mode pill badge,
+// and non-activating click/keyboard confirmation controls on focus change.
 // All signal reads inside Draw strictly use .Peek() (zero reactive .Get()).
 func HudView(state *HudState) func() {
 	grad := ui.LinearGradient{
@@ -187,8 +191,8 @@ func HudView(state *HudState) func() {
 			Style(s.Of(
 				s.Width(s.Fill),
 				s.Height(s.Fill),
-				s.PaddingX(18),
-				s.PaddingY(14),
+				s.PaddingX(14),
+				s.PaddingY(12),
 				s.Background(hudBgColor),
 				s.Radius(HudCornerRadius),
 				s.BorderWidth(1),
@@ -196,17 +200,16 @@ func HudView(state *HudState) func() {
 			)).
 			Children(func() {
 				ui.Row().
-					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Gap(16), s.Align(s.Center))).
+					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Gap(14), s.Align(s.Center))).
 					Children(func() {
-						// Left: 60fps 3-wave gradient visualizer inside subtle recessed acoustic well.
+						// Left: 60fps 3-wave gradient visualizer inside borderless recessed acoustic well (no nested card border).
 						ui.Box().
 							Style(s.Of(
-								s.Width(182),
-								s.Height(72),
-								s.Radius(14),
+								s.Width(124),
+								s.Height(54),
+								s.NoShrink(true),
+								s.Radius(12),
 								s.Background(hudWaveWellBg),
-								s.BorderWidth(1),
-								s.BorderColor(hudBorder),
 							)).
 							Draw(func(p *ui.Painter, r ui.Rect) {
 								recording := state.Recording.Peek()
@@ -221,7 +224,7 @@ func HudView(state *HudState) func() {
 									p.RepaintAfter(16 * time.Millisecond)
 								}
 
-								padX := float32(10.0)
+								padX := float32(8.0)
 								innerW := r.W - padX*2
 								if innerW <= 8 {
 									return
@@ -231,21 +234,21 @@ func HudView(state *HudState) func() {
 								// Subtle center reference line
 								p.Fill(ui.Rect{X: r.X + padX, Y: cy - 0.5, W: innerW, H: 1}, s.Hex("#252a3a"), 0)
 
-								ampBase := float32(5.5)
+								ampBase := float32(4.2)
 								if recording {
-									ampBase = 7.5 + level*21.0
+									ampBase = 5.5 + level*15.5
 								} else if pending {
-									ampBase = 4.5
+									ampBase = 3.5
 								} else if errText != "" {
-									ampBase = 3.0
+									ampBase = 2.5
 								}
 
 								for w := range 3 {
 									var path ui.Path
-									freq := 0.052 + float64(w)*0.017
+									freq := 0.062 + float64(w)*0.020
 									phaseOff := phase + float64(w)*1.45
 									amp := ampBase * (1.0 - float32(w)*0.22)
-									steps := 40
+									steps := 36
 									for i := 0; i <= steps; i++ {
 										t := float32(i) / float32(steps)
 										x := r.X + padX + t*innerW
@@ -257,23 +260,23 @@ func HudView(state *HudState) func() {
 											path.LineTo(x, y)
 										}
 									}
-									strokeW := float32(2.8 - float32(w)*0.55)
+									strokeW := float32(2.4 - float32(w)*0.45)
 									p.StrokePathGradient(&path, strokeW, grad)
 								}
 							})
 
 						// Right: live streaming transcript preview + status/engine badges + pending actions.
 						ui.Column().
-							Style(s.Of(s.Grow(1), s.Gap(6))).
+							Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(5))).
 							Children(func() {
 								ui.Row().
-									Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).
+									Style(s.Of(s.Width(s.Fill), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).
 									Children(func() {
 										ui.Row().
-											Style(s.Of(s.Gap(8), s.Align(s.Center))).
+											Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(7), s.Align(s.Center), s.Overflow(s.ClipX))).
 											Children(func() {
 												ui.Box().
-													Style(s.Of(s.Width(8), s.Height(8), s.Radius(4))).
+													Style(s.Of(s.Width(8), s.Height(8), s.NoShrink(true), s.Radius(4))).
 													Draw(func(p *ui.Painter, r ui.Rect) {
 														c := waveCyan
 														if state.PendingConfirm.Peek() {
@@ -303,22 +306,22 @@ func HudView(state *HudState) func() {
 														return "正在聆听..."
 													}
 													return "收尾识别中..."
-												}).Style(s.Of(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(hudTextMute), s.SingleLine(true)))
+												}).Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(hudTextMute), s.SingleLine(true)))
 											})
 
 										ui.Dynamic(func() {
 											if state.PendingConfirm.Get() {
 												ui.Row().
-													Style(s.Of(s.Gap(8), s.Align(s.Center))).
+													Style(s.Of(s.NoShrink(true), s.Gap(6), s.Align(s.Center))).
 													Children(func() {
 														ui.Box().
 															Style(s.Of(
 																s.PaddingX(10),
 																s.PaddingY(4),
 																s.Radius(8),
-																s.Background(hudBtnBg),
-																s.BorderWidth(1),
-																s.BorderColor(waveCyan),
+																s.Background(hudAccentBg),
+																s.Cursor(s.CursorPointer),
+																s.Hover(s.Background(hudAccentHover)),
 															)).
 															OnClick(func() {
 																if state.OnConfirmPending != nil {
@@ -326,7 +329,7 @@ func HudView(state *HudState) func() {
 																}
 															}).
 															Children(func() {
-																ui.Text("确认提交").Style(s.Of(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(hudTextMain)))
+																ui.Text("确认提交").Style(s.Of(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(hudTextMain), s.SingleLine(true)))
 															})
 
 														ui.Box().
@@ -337,6 +340,8 @@ func HudView(state *HudState) func() {
 																s.Background(hudBtnMuted),
 																s.BorderWidth(1),
 																s.BorderColor(hudBorder),
+																s.Cursor(s.CursorPointer),
+																s.Hover(s.Background(hudBtnHover)),
 															)).
 															OnClick(func() {
 																if state.OnDismissPending != nil {
@@ -344,7 +349,7 @@ func HudView(state *HudState) func() {
 																}
 															}).
 															Children(func() {
-																ui.Text("丢弃").Style(s.Of(s.FontSize(11), s.TextColor(hudTextMute)))
+																ui.Text("丢弃").Style(s.Of(s.FontSize(11.5), s.TextColor(hudBtnTextMute), s.SingleLine(true)))
 															})
 													})
 												return
@@ -365,15 +370,14 @@ func HudView(state *HudState) func() {
 											}
 											ui.Box().
 												Style(s.Of(
+													s.NoShrink(true),
 													s.PaddingX(8),
 													s.PaddingY(3),
 													s.Radius(8),
 													s.Background(hudPillBg),
-													s.BorderWidth(1),
-													s.BorderColor(hudBorder),
 												)).
 												Children(func() {
-													ui.Text(badgeTxt).Style(s.Of(s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(waveCyan), s.SingleLine(true)))
+													ui.Text(badgeTxt).Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(hudPillText), s.SingleLine(true)))
 												})
 										})
 									})
@@ -384,8 +388,8 @@ func HudView(state *HudState) func() {
 										if txt == "" {
 											txt = "等待确认提交"
 										}
-										ui.Text(FormatStreamingPreview(txt, false, false, 48)).
-											Style(s.Of(s.FontSize(13.5), s.TextColor(hudTextMain)))
+										ui.Text(FormatStreamingPreview(txt, false, false, 46)).
+											Style(s.Of(s.FontSize(12.5), s.LineHeight(1.35), s.MaxLines(2), s.TextColor(hudTextMain)))
 										return
 									}
 									var line string
@@ -404,7 +408,7 @@ func HudView(state *HudState) func() {
 											line = "等待语音输入"
 										}
 									}
-									ui.Text(line).Style(s.Of(s.FontSize(16), s.TextColor(col), s.SingleLine(true)))
+									ui.Text(line).Style(s.Of(s.FontSize(14.5), s.TextColor(col), s.SingleLine(true)))
 								})
 							})
 					})

@@ -150,3 +150,45 @@ func TestDeepLinkConfirmViewApproval(t *testing.T) {
 		t.Fatalf("expected approved=true denied=false, got %v/%v", approved, denied)
 	}
 }
+
+func TestPickViewCapsHeightAndScrollsManyRows(t *testing.T) {
+	if got := ComputePickHeight(8); got > PickMaxHeight {
+		t.Fatalf("expected ComputePickHeight(8) <= %d, got %d", PickMaxHeight, got)
+	}
+	st := NewPickState()
+	rows := make([]controller.CandidateRow, 8)
+	for i := range rows {
+		rows[i] = controller.CandidateRow{
+			ProviderID: "p",
+			Name:       "Channel",
+			Text:       "多通道滚动回归测试文本",
+			State:      controller.RowFinal,
+			LatencyMS:  uint64(60 + i*10),
+		}
+	}
+	st.Rows.Set(rows)
+	tr := mygoui.NewTester(PickView(st, nil, nil), PickWidth, float32(ComputePickHeight(len(rows))))
+	defer tr.Close()
+	tr.Frame()
+	if got := tr.Untracked(); len(got) > 0 {
+		t.Fatalf("PickView 8-row had untracked signal reads: %v", got)
+	}
+}
+
+func TestSettingsViewMinWindowSizeAllTabs(t *testing.T) {
+	st := NewSettingsState()
+	st.ActiveEngine.Set("all")
+	st.Theme.Set("dark")
+	tr := mygoui.NewTester(SettingsView(st), SettingsMinWidth, SettingsMinHeight)
+	defer tr.Close()
+	tr.Frame()
+	for _, tab := range []string{"向导", "识别", "插件与路由", "账号", "通道对比", "Jev 择优", "快捷键", "音频", "输出", "通用"} {
+		if err := tr.Click(tab); err != nil {
+			t.Fatalf("min-size click tab %q failed: %v", tab, err)
+		}
+		tr.Frame()
+	}
+	if got := tr.Untracked(); len(got) > 0 {
+		t.Fatalf("SettingsView min-size had untracked signal reads: %v", got)
+	}
+}
