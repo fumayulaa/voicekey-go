@@ -7,11 +7,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/fumayulaa/voicekey-go/assets"
+	"github.com/fumayulaa/voicekey-go/internal/applog"
 	"github.com/fumayulaa/voicekey-go/internal/audio"
 	"github.com/fumayulaa/voicekey-go/internal/controller"
 	"github.com/fumayulaa/voicekey-go/internal/ipc"
@@ -39,6 +42,35 @@ import (
 )
 
 const AppVersion = "1.0.7"
+
+// AppCommit may be injected via -ldflags "-X main.AppCommit=<sha>".
+var AppCommit = ""
+
+func resolvedAppCommit() string {
+	if s := strings.TrimSpace(AppCommit); s != "" {
+		return s
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) > 0 {
+				if len(s.Value) > 12 {
+					return s.Value[:12]
+				}
+				return s.Value
+			}
+		}
+	}
+	return "dev"
+}
+
+func shouldHideWindowOnClose(evQuitting, appQuitting bool) bool {
+	return !evQuitting && !appQuitting
+}
+
+func startReplacementProcess(exe string, args []string) error {
+	cmd := exec.Command(exe, args...)
+	return cmd.Start()
+}
 
 func main() {
 	if len(os.Args) > 1 {
@@ -349,7 +381,10 @@ func extractDeepLinkArg(args []string) string {
 	return ""
 }
 
-func parseDesktopFlags(args []string) (headlessNoShow bool, replace bool) {
+func parseDesktopFlags(args []string) (headlessNoShow bool, replace bool, debugLog bool) {
+	if os.Getenv("VOICEKEY_DEBUG") == "1" {
+		debugLog = true
+	}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--data-dir":
@@ -361,9 +396,11 @@ func parseDesktopFlags(args []string) (headlessNoShow bool, replace bool) {
 			headlessNoShow = true
 		case "--replace", "--restart":
 			replace = true
+		case "--debug":
+			debugLog = true
 		}
 	}
-	return headlessNoShow, replace
+	return headlessNoShow, replace, debugLog
 }
 
 func probeRunningDaemonVersion(dataDir string) (version string, running bool) {
@@ -513,9 +550,25 @@ func formatTrayTranscriptLabel(idx int, e stats.RecentPlainEntry) string {
 	return fmt.Sprintf("%d. %s%s", idx+1, shortTS, singleLine)
 }
 
+func openDirInExplorer(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.Command("open", path).Start()
+	case "windows":
+		return exec.Command("explorer.exe", path).Start()
+	default:
+		return exec.Command("xdg-open", path).Start()
+	}
+}
+
 func runDesktopApp(args []string) error {
-	trayOnlyFlag, replaceFlag := parseDesktopFlags(args)
+	trayOnlyFlag, replaceFlag, debugLogFlag := parseDesktopFlags(args)
 	dataDir := settings.DataDir()
+	bootTime := time.Now()
+	appCommit := resolvedAppCommit()
 
 	mygo.App.SetName("VoiceKey")
 	mygo.App.SetVersion(AppVersion)
@@ -539,12 +592,77 @@ func runDesktopApp(args []string) error {
 		return nil
 	}
 
+	// Initialize structured rotating logger AFTER acquiring the single-instance
+	// lock and BEFORE mygo.App.Run() so crash.log deltas are inspected before
+	// mygo's >1 MiB startup truncation.
+	logDir, pathErr := mygo.App.Path(mygo.PathLogs)
+	if pathErr != nil || strings.TrimSpace(logDir) == "" {
+		logDir = applog.DefaultLogDir("VoiceKey")
+	}
+	appLog := applog.Open(applog.Options{
+		Dir:          logDir,
+		MaxFileBytes: applog.DefaultMaxFileBytes,
+		MaxFiles:     applog.DefaultMaxFiles,
+		QueueSize:    applog.DefaultQueueSize,
+		Debug:        debugLogFlag,
+		Build: applog.BuildInfo{
+			Version: AppVersion,
+			Commit:  appCommit,
+			BootID:  applog.NewBootID(),
+			PID:     os.Getpid(),
+			OS:      runtime.GOOS,
+			Arch:    runtime.GOARCH,
+		},
+	})
+	defer appLog.Close(1500 * time.Millisecond)
+
+	startupAnomaly := appLog.InspectStartupCrash()
+	appLog.Info("app_start",
+		slog.String("version", AppVersion),
+		slog.String("commit", appCommit),
+		slog.String("os", runtime.GOOS),
+		slog.String("arch", runtime.GOARCH),
+		slog.Bool("elevated", platform.IsProcessElevated()),
+		slog.Bool("debug", debugLogFlag),
+		slog.Bool("baseline_init", startupAnomaly.BaselineInit),
+	)
+	switch startupAnomaly.Kind {
+	case "previous_crash_detected":
+		appLog.Error("previous_crash_detected",
+			slog.String("prev_boot_id", startupAnomaly.PrevBootID),
+			slog.Int("prev_pid", startupAnomaly.PrevPID),
+			slog.Int64("crash_bytes_delta", startupAnomaly.CrashBytes),
+			slog.String("crash_signal", startupAnomaly.CrashSignal),
+			slog.String("crash_frame", startupAnomaly.CrashFrame),
+		)
+	case "unclean_exit":
+		appLog.Warn("unclean_exit",
+			slog.String("prev_boot_id", startupAnomaly.PrevBootID),
+			slog.Int("prev_pid", startupAnomaly.PrevPID),
+			slog.String("source", startupAnomaly.PrevQuitSource),
+		)
+	}
+
+	var (
+		hotEventDropped atomic.Uint64
+		replayDropped   atomic.Uint64
+	)
+
 	// Keep the tray daemon alive when all windows are hidden/closed, and track explicit Quit
-	// so settingsWin.OnClose hides to tray on [X] click without blocking mygo.App.Quit()!
+	// so window OnClose hides instead of destroying/blocking mygo.App.Quit().
 	var appQuitting atomic.Bool
 	mygo.App.OnWindowAllClosed(func() {})
-	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		appQuitting.Store(true)
+		src := "before_quit"
+		if e != nil && e.SessionEnding {
+			src = "session_ending"
+		}
+		appLog.RecordQuitIntent(src)
+	})
+	mygo.App.OnQuitCanceled(func() {
+		appQuitting.Store(false)
+		appLog.ClearQuitIntent()
 	})
 	if runtime.GOOS == "darwin" {
 		mygo.App.SetActivationPolicy("accessory")
@@ -941,6 +1059,16 @@ func runDesktopApp(args []string) error {
 				})
 			},
 			OnUtterance: func(out controller.UtteranceOutcome) {
+				appLog.Info("utterance_done",
+					slog.String("mode", out.Mode.String()),
+					slog.String("outcome", out.Status),
+					slog.String("provider", out.ProviderID),
+					slog.String("app_name", out.TargetApp),
+					slog.Int64("duration_ms", out.DurationMS),
+					slog.Int64("latency_ms", out.LatencyMS),
+					slog.Int("char_count", len([]rune(out.Text))),
+					slog.String("error_code", out.ErrorCode),
+				)
 				if strings.TrimSpace(out.Text) != "" {
 					recentPlain.Add(out.Text, out.Status)
 					if rebuildTrayFn != nil {
@@ -1238,26 +1366,38 @@ func runDesktopApp(args []string) error {
 		curCfg := cfg
 		cfgMu.Unlock()
 		return map[string]any{
-			"version":          AppVersion,
-			"os":               runtime.GOOS,
-			"arch":             runtime.GOARCH,
-			"mode":             ctl.Mode().String(),
-			"recording":        ctl.IsRecording(),
-			"paused":           pausedAtomic.Load(),
-			"channel":          curCfg.Channel,
-			"multi":            curCfg.Multi,
-			"pick_mode":        curCfg.Channel == "all",
-			"streaming":        curCfg.Streaming,
-			"live_text":        curCfg.LiveText,
-			"silence_stop":     curCfg.SilenceStop,
-			"hold_key":         curCfg.HoldDisplayName(),
-			"tap_key":          curCfg.TapDisplayName(),
+			"version":             AppVersion,
+			"commit":              appCommit,
+			"boot_id":             appLog.BootID(),
+			"pid":                 os.Getpid(),
+			"uptime_sec":          int64(time.Since(bootTime).Seconds()),
+			"log_path":            appLog.LogPath(),
+			"last_abnormal_exit":  appLog.LastAbnormalExit(),
+			"dropped_events": map[string]uint64{
+				"log":         appLog.Dropped(),
+				"hot_event":   hotEventDropped.Load(),
+				"replay":      replayDropped.Load(),
+				"audio_frame": capture.DroppedFrames(),
+			},
+			"os":                  runtime.GOOS,
+			"arch":                runtime.GOARCH,
+			"mode":                ctl.Mode().String(),
+			"recording":           ctl.IsRecording(),
+			"paused":              pausedAtomic.Load(),
+			"channel":             curCfg.Channel,
+			"multi":               curCfg.Multi,
+			"pick_mode":           curCfg.Channel == "all",
+			"streaming":           curCfg.Streaming,
+			"live_text":           curCfg.LiveText,
+			"silence_stop":        curCfg.SilenceStop,
+			"hold_key":            curCfg.HoldDisplayName(),
+			"tap_key":             curCfg.TapDisplayName(),
 			"hook_installed":      platform.IsHotkeyHookActive(),
 			"elevated":            platform.IsProcessElevated(),
 			"configured_mic":      curCfg.Mic,
-			"microphone_count": len(mics),
-			"rows":             ctl.Rows(),
-			"selected":         ctl.SelectedIndex(),
+			"microphone_count":    len(mics),
+			"rows":                ctl.Rows(),
+			"selected":            ctl.SelectedIndex(),
 			"focus_change_action": curCfg.FocusChangeAction,
 			"history_enabled":     curCfg.HistoryEnabled,
 			"pending_confirm":     pt != "",
@@ -1347,6 +1487,14 @@ func runDesktopApp(args []string) error {
 		if rebuildTrayFn != nil {
 			mygo.RunOnMain(rebuildTrayFn)
 		}
+		appLog.Info("config_reloaded",
+			slog.Bool("reloaded", true),
+			slog.Int("providers", len(pList)),
+			slog.Uint64("log_dropped", appLog.Dropped()),
+			slog.Uint64("hot_dropped", hotEventDropped.Load()),
+			slog.Uint64("replay_dropped", replayDropped.Load()),
+			slog.Uint64("audio_dropped", capture.DroppedFrames()),
+		)
 		return map[string]any{"reloaded": true, "providers": len(pList)}, nil
 	}
 	ipcSrv.Register(ipc.MethodPluginReload, reloadFn)
@@ -1361,6 +1509,7 @@ func runDesktopApp(args []string) error {
 	})
 	ipcSrv.Register(ipc.MethodDaemonQuit, func(_ context.Context, _ json.RawMessage) (any, error) {
 		appQuitting.Store(true)
+		appLog.RecordQuitIntent("ipc_quit")
 		go func() {
 			time.Sleep(40 * time.Millisecond)
 			mygo.RunOnMain(func() {
@@ -1372,6 +1521,7 @@ func runDesktopApp(args []string) error {
 	ipcSrv.Register(ipc.MethodDaemonRestart, func(_ context.Context, _ json.RawMessage) (any, error) {
 		exe, err := os.Executable()
 		if err != nil {
+			appLog.Error("restart_spawn_failed", slog.String("error_code", applog.ClassifyError(err)))
 			return nil, err
 		}
 		for _, suf := range []string{".old.exe", ".bak.exe", "-old.exe", "-bak.exe"} {
@@ -1384,19 +1534,35 @@ func runDesktopApp(args []string) error {
 			}
 		}
 		spawnArgs := []string{"--tray-only", "--replace", "--data-dir", dataDir}
+		if err := startReplacementProcess(exe, spawnArgs); err != nil {
+			appLog.Error("restart_spawn_failed", slog.String("error_code", applog.ClassifyError(err)))
+			return nil, fmt.Errorf("start replacement process: %w", err)
+		}
 		appQuitting.Store(true)
+		appLog.RecordQuitIntent("ipc_restart")
 		go func() {
 			time.Sleep(60 * time.Millisecond)
-			cmd := exec.Command(exe, spawnArgs...)
-			_ = cmd.Start()
 			mygo.RunOnMain(func() {
 				mygo.App.Quit()
 			})
 		}()
 		return map[string]any{"restarting": true, "executable": exe}, nil
 	})
-	_ = ipcSrv.Start(appCtx)
+	if err := ipcSrv.Start(appCtx); err != nil {
+		appLog.Error("ipc_start_failed", slog.String("error_code", applog.ClassifyError(err)))
+	}
 	defer ipcSrv.Close()
+
+	mygo.App.OnQuit(func() {
+		appLog.MarkCleanShutdown(
+			"app_quit",
+			time.Since(bootTime),
+			hotEventDropped.Load(),
+			replayDropped.Load(),
+			capture.DroppedFrames(),
+		)
+		appLog.Close(1500 * time.Millisecond)
+	})
 
 	mygo.App.OnOpenURL(func(rawURL string) {
 		if spec, err := ipc.ParseDeepLink(rawURL); err == nil {
@@ -1419,6 +1585,11 @@ func runDesktopApp(args []string) error {
 	})
 
 	mygo.App.WhenReady(func() {
+		appLog.SyncPostRunBaseline()
+		appLog.Info("app_ready",
+			slog.Bool("accessibility", backend.IsAccessibilityGranted()),
+			slog.Bool("hook_installed", platform.IsHotkeyHookActive()),
+		)
 		_ = mygo.App.RegisterURLScheme("voicekey")
 
 		cfgMu.Lock()
@@ -1432,6 +1603,14 @@ func runDesktopApp(args []string) error {
 		hudOpts.Hidden = true
 		hudOpts.Content = ui.View(vkui.HudView(hudState))
 		hudWin = mygo.NewWindow(hudOpts)
+		hudWin.OnClose(func(e *mygo.CloseEvent) {
+			if !shouldHideWindowOnClose(e != nil && e.Quitting, appQuitting.Load()) {
+				return
+			}
+			e.PreventDefault()
+			appLog.Warn("window_close_hidden", slog.String("window", "hud"))
+			hudWin.Hide()
+		})
 		vkui.PositionHudWindow(hudWin)
 
 		pickOpts := vkui.PickWindowOptions(len(cfg.Multi))
@@ -1444,6 +1623,14 @@ func runDesktopApp(args []string) error {
 			go ctl.CancelSession()
 		}))
 		pickWin = mygo.NewWindow(pickOpts)
+		pickWin.OnClose(func(e *mygo.CloseEvent) {
+			if !shouldHideWindowOnClose(e != nil && e.Quitting, appQuitting.Load()) {
+				return
+			}
+			e.PreventDefault()
+			appLog.Warn("window_close_hidden", slog.String("window", "pick"))
+			pickWin.Hide()
+		})
 		vkui.PositionPickWindow(pickWin, platform.CaretRect{}, false, len(cfg.Multi))
 
 		floatState.Theme.Set(cfg.Theme)
@@ -1492,6 +1679,14 @@ func runDesktopApp(args []string) error {
 		floatOpts := vkui.FloatPillWindowOptions()
 		floatOpts.Content = ui.View(vkui.FloatPillView(floatState))
 		floatWin = mygo.NewWindow(floatOpts)
+		floatWin.OnClose(func(e *mygo.CloseEvent) {
+			if !shouldHideWindowOnClose(e != nil && e.Quitting, appQuitting.Load()) {
+				return
+			}
+			e.PreventDefault()
+			appLog.Warn("window_close_hidden", slog.String("window", "float"))
+			floatWin.Hide()
+		})
 		cfgMu.Lock()
 		initFX, initFY := cfg.FloatX, cfg.FloatY
 		cfgMu.Unlock()
@@ -1953,10 +2148,11 @@ func runDesktopApp(args []string) error {
 		setOpts.Content = ui.View(vkui.SettingsView(settingsState))
 		settingsWin = mygo.NewWindow(setOpts)
 		settingsWin.OnClose(func(e *mygo.CloseEvent) {
-			if appQuitting.Load() {
+			if !shouldHideWindowOnClose(e != nil && e.Quitting, appQuitting.Load()) {
 				return
 			}
 			e.PreventDefault()
+			appLog.Info("window_close_hidden", slog.String("window", "settings"))
 			stopMeter()
 			if hm != nil {
 				hm.SetRecording(false, false)
@@ -2105,6 +2301,10 @@ func runDesktopApp(args []string) error {
 						_, _ = reloadFn(appCtx, nil)
 					}()
 				},
+				OnOpenLogsDir: func() {
+					_ = os.MkdirAll(logDir, 0o700)
+					go func() { _ = openDirInExplorer(logDir) }()
+				},
 				OnOpenSettings: func() {
 					if settingsWin != nil {
 						settingsWin.Show()
@@ -2114,6 +2314,7 @@ func runDesktopApp(args []string) error {
 				},
 				OnQuit: func() {
 					appQuitting.Store(true)
+					appLog.RecordQuitIntent("tray_quit")
 					stopMeter()
 					mygo.App.Quit()
 				},
@@ -2228,11 +2429,13 @@ func runDesktopApp(args []string) error {
 			select {
 			case replayCh <- replayReq{code: code, down: down}:
 			default:
+				replayDropped.Add(1)
 			}
 		}, func(ev platform.HotEvent) {
 			select {
 			case hotEventCh <- ev:
 			default:
+				hotEventDropped.Add(1)
 			}
 		})
 		hm.SetConfig(buildHotkeyConfigFromSettings(cfg))
@@ -2240,7 +2443,9 @@ func runDesktopApp(args []string) error {
 		syncHotkeyPicking()
 
 		go func() {
-			_ = backend.StartHotkeyListener(appCtx, hm.Handle)
+			if err := backend.StartHotkeyListener(appCtx, hm.Handle); err != nil {
+				appLog.Error("hotkey_listener_error", slog.String("error_code", applog.ClassifyError(err)))
+			}
 		}()
 
 		if dl := extractDeepLinkArg(args); dl != "" {

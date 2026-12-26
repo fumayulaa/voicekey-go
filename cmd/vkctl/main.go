@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fumayulaa/voicekey-go/internal/applog"
 	"github.com/fumayulaa/voicekey-go/internal/ipc"
 	"github.com/fumayulaa/voicekey-go/internal/settings"
 )
@@ -28,15 +29,54 @@ func main() {
 
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|tab|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|stats [--period today|7d|30d|all]|history [--limit N]|history-clear [--all]|reload|restart|quit|deeplink URL>")
+		fmt.Fprintln(os.Stderr, "Usage: vkctl [--data-dir DIR] [--timeout-ms N] <status|logs [--lines N] [--level INFO|WARN|ERROR] [--crash]|mics|set-mic <ID|NAME|default>|toggle|start|stop|set-channel ID [--multi a,b]|sim-tap|sim-hold [MS]|pick <1-9|tab|up|down|enter|esc>|test-wav WAV [--channel ID] [--fast]|commit-pending|dismiss-pending|stats [--period today|7d|30d|all]|history [--limit N]|history-clear [--all]|reload|restart|quit|deeplink URL>")
 		os.Exit(2)
+	}
+
+	cmd := args[0]
+	if cmd == "logs" {
+		opts := applog.ReadLogsOptions{
+			Dir:   applog.DefaultLogDir("VoiceKey"),
+			Lines: 50,
+		}
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--lines", "-n":
+				if i+1 < len(args) {
+					if v, err := strconv.Atoi(args[i+1]); err == nil && v > 0 {
+						opts.Lines = v
+					}
+					i++
+				}
+			case "--level":
+				if i+1 < len(args) {
+					opts.MinLevel = args[i+1]
+					i++
+				}
+			case "--crash":
+				opts.CrashOnly = true
+			case "--log-dir":
+				if i+1 < len(args) {
+					opts.Dir = args[i+1]
+					i++
+				}
+			}
+		}
+		res, err := applog.ReadLogs(opts)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vkctl logs failed: %v\n", err)
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 
 	client := ipc.NewClient(dir)
-	cmd := args[0]
 
 	var method string
 	var params any

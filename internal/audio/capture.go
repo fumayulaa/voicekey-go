@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/plugins/audiocapture"
@@ -333,9 +334,15 @@ type MyGoCapture struct {
 	activeDevice string
 	fallbackUsed bool
 	sink         func(pcm []int16, level float32)
-	watchGen     uint64
-	watchCancel  context.CancelFunc
-	workerStop   chan struct{}
+	watchGen      uint64
+	watchCancel   context.CancelFunc
+	workerStop    chan struct{}
+	droppedFrames atomic.Uint64
+}
+
+// DroppedFrames returns the cumulative count of PCM frames dropped due to backpressure.
+func (c *MyGoCapture) DroppedFrames() uint64 {
+	return c.droppedFrames.Load()
 }
 
 // NewMyGoCapture constructs a microphone Capture using mygo's audiocapture plugin.
@@ -423,6 +430,7 @@ func (c *MyGoCapture) Start(ctx context.Context, onFrame func(pcm []int16, level
 					select {
 					case frameCh <- asyncFrame{pcm: frame, level: level}:
 					default:
+						c.droppedFrames.Add(1)
 					}
 				}
 				sliceMu.Unlock()
