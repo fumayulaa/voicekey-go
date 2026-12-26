@@ -656,6 +656,7 @@ func runDesktopApp(args []string) error {
 	settingsState.StripPunctuation.Set(cfg.StripPunctuation)
 	settingsState.AddTrailing.Set(cfg.AddTrailingSpace)
 	settingsState.OpenAtLogin.Set(cfg.Autostart)
+	settingsState.AlwaysShowFloat.Set(cfg.AlwaysShowFloat)
 	settingsState.Theme.Set(cfg.Theme)
 	settingsState.JevEnabled.Set(cfg.Jev.Mode != jev.ModeOff)
 	settingsState.JevWaitMS.Set(float64(cfg.Jev.SelectionWaitMS))
@@ -704,11 +705,12 @@ func runDesktopApp(args []string) error {
 		settingsState.ActivePage.Set(vkui.PageOnboarding)
 	}
 
-	var hudWin, pickWin, settingsWin *mygo.Window
+	var hudWin, pickWin, floatWin, settingsWin *mygo.Window
+	floatState := vkui.NewFloatPillState()
 	var hm *platform.HotkeyMachine
 	var stateMu sync.Mutex
-	var pickActive, hudPending bool
-	var hudShownOnce, pickShownOnce bool
+	var pickActive, hudActive, hudPending bool
+	var hudShownOnce, pickShownOnce, floatShownOnce bool
 	var lastPickRowCount int
 	var lastPickCaret platform.CaretRect
 	var lastPickHasCaret bool
@@ -723,6 +725,7 @@ func runDesktopApp(args []string) error {
 
 	var rebuildTrayFn func()
 	var syncMeterPreviewFn func()
+	var syncFloatPillFn func()
 
 	ctl := controller.NewController(controller.Config{
 		Backend:        backend,
@@ -749,14 +752,18 @@ func runDesktopApp(args []string) error {
 		Settings: buildControllerSettings(cfg),
 		Callbacks: controller.Callbacks{
 			OnHud: func(snap controller.HudSnapshot) {
+				showHud := snap.Mode == controller.ModeSingle || snap.PendingConfirm || snap.Err != ""
 				stateMu.Lock()
 				hudPending = snap.PendingConfirm
+				hudActive = showHud
 				stateMu.Unlock()
 				syncHotkeyPicking()
+				if syncFloatPillFn != nil {
+					syncFloatPillFn()
+				}
 				if hudWin == nil {
 					return
 				}
-				showHud := snap.Mode == controller.ModeSingle || snap.PendingConfirm || snap.Err != ""
 				hudWin.Update(func() {
 					hudState.Apply(snap)
 					hudWin.SetIgnoreMouseEvents(!snap.PendingConfirm)
@@ -783,6 +790,9 @@ func runDesktopApp(args []string) error {
 				pickActive = showPick
 				stateMu.Unlock()
 				syncHotkeyPicking()
+				if syncFloatPillFn != nil {
+					syncFloatPillFn()
+				}
 				if pickWin == nil {
 					return
 				}
@@ -1241,6 +1251,80 @@ func runDesktopApp(args []string) error {
 		pickWin = mygo.NewWindow(pickOpts)
 		vkui.PositionPickWindow(pickWin, platform.CaretRect{}, false, len(cfg.Multi))
 
+		floatState.OnToggleDictation = func() {
+			if pausedAtomic.Load() {
+				pausedAtomic.Store(false)
+				if hm != nil {
+					hm.SetPaused(false)
+				}
+				if rebuildTrayFn != nil {
+					rebuildTrayFn()
+				}
+			}
+			go func() {
+				if ctl.IsRecording() {
+					_ = ctl.StopRecording(appCtx)
+				} else {
+					_ = ctl.StartSession(appCtx, true)
+				}
+			}()
+		}
+		floatState.OnOpenSettings = func() {
+			if settingsWin != nil {
+				settingsWin.Show()
+				settingsWin.Focus()
+				if syncMeterPreviewFn != nil {
+					syncMeterPreviewFn()
+				}
+			}
+		}
+		floatOpts := vkui.FloatPillWindowOptions()
+		floatOpts.Content = ui.View(vkui.FloatPillView(floatState))
+		floatWin = mygo.NewWindow(floatOpts)
+		vkui.PositionFloatPillWindow(floatWin)
+
+		syncFloatPillFn = func() {
+			if floatWin == nil {
+				return
+			}
+			cfgMu.Lock()
+			show := cfg.AlwaysShowFloat
+			chID := cfg.Channel
+			cfgMu.Unlock()
+			stateMu.Lock()
+			busy := hudActive || pickActive
+			stateMu.Unlock()
+			p := pausedAtomic.Load()
+			rec := ctl.IsRecording()
+			chLabel := chID
+			for _, ci := range chanInfos {
+				if ci.ID == chID {
+					chLabel = ci.Name
+					break
+				}
+			}
+			if chID == "all" {
+				chLabel = "多渠道 Pick"
+			} else if chID == "group/default" {
+				chLabel = "智能容灾"
+			}
+			floatWin.Update(func() {
+				floatState.ChannelLabel.Set(chLabel)
+				floatState.Paused.Set(p)
+				floatState.Recording.Set(rec)
+				if show && !busy {
+					if !floatShownOnce {
+						vkui.PositionFloatPillWindow(floatWin)
+						floatShownOnce = true
+					}
+					floatWin.ShowInactive()
+				} else {
+					floatWin.Hide()
+				}
+			})
+		}
+		syncFloatPillFn()
+
 		// Background live microphone level meter ONLY when Settings is visible on Audio / Onboarding Step 2
 		// and no active dictation session is using capture!
 		var meterMu sync.Mutex
@@ -1449,6 +1533,17 @@ func runDesktopApp(args []string) error {
 				s.Autostart = open
 			})
 		}
+		settingsState.OnAlwaysShowFloatChanged = func(show bool) {
+			applyAndSaveSettings(func(s *settings.Settings) {
+				s.AlwaysShowFloat = show
+			})
+			if syncFloatPillFn != nil {
+				syncFloatPillFn()
+			}
+			if rebuildTrayFn != nil {
+				rebuildTrayFn()
+			}
+		}
 		settingsState.OnThemeChanged = func(th string) {
 			applyAndSaveSettings(func(s *settings.Settings) {
 				s.Theme = th
@@ -1598,10 +1693,34 @@ func runDesktopApp(args []string) error {
 					}
 					syncMeterPreviewFn()
 				},
+				AlwaysShowFloat: func() bool {
+					cfgMu.Lock()
+					defer cfgMu.Unlock()
+					return cfg.AlwaysShowFloat
+				}(),
+				OnToggleFloat: func(show bool) {
+					applyAndSaveSettings(func(s *settings.Settings) {
+						s.AlwaysShowFloat = show
+					})
+					if settingsWin != nil {
+						settingsWin.Update(func() {
+							settingsState.AlwaysShowFloat.Set(show)
+						})
+					}
+					if syncFloatPillFn != nil {
+						syncFloatPillFn()
+					}
+					if rebuildTrayFn != nil {
+						rebuildTrayFn()
+					}
+				},
 				OnTogglePause: func(p bool) {
 					pausedAtomic.Store(p)
 					if hm != nil {
 						hm.SetPaused(p)
+					}
+					if syncFloatPillFn != nil {
+						syncFloatPillFn()
 					}
 					if rebuildTrayFn != nil {
 						rebuildTrayFn()

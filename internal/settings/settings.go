@@ -130,6 +130,7 @@ type Settings struct {
 	SoundError               string          `json:"soundError"`
 	Autostart                bool            `json:"autostart"`
 	Theme                    string          `json:"theme"`
+	AlwaysShowFloat          bool            `json:"alwaysShowFloat"`
 	LowerSystemVolume        bool            `json:"lowerSystemVolume"`
 	LowerSystemVolumePercent int             `json:"lowerSystemVolumePercent"`
 	Onboarded                bool            `json:"onboarded"`
@@ -168,6 +169,7 @@ func DefaultSettings() Settings {
 		SoundError:               "Basso",
 		Autostart:                false,
 		Theme:                    "system",
+		AlwaysShowFloat:          true,
 		LowerSystemVolume:        false,
 		LowerSystemVolumePercent: LowerSystemVolumePercentDefault,
 		Onboarded:                false,

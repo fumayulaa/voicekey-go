@@ -450,34 +450,36 @@ type SettingsState struct {
 	AddTrailing      *ui.Signal[bool]
 
 	// General
-	OpenAtLogin *ui.Signal[bool]
-	Theme       *ui.Signal[string] // system | light | dark
+	OpenAtLogin     *ui.Signal[bool]
+	AlwaysShowFloat *ui.Signal[bool]
+	Theme           *ui.Signal[string] // system | light | dark
 
 	// Hooks
-	OnPageChanged         func(SettingsPage)
-	OnSelectEngine        func(id string)
-	OnMultiChannelsChange func(ids []string)
-	OnSettingsSync        func()
-	OnOpenAtLoginChanged  func(bool)
-	OnThemeChanged        func(string)
-	OnStartCompare        func()
-	OnStopCompare         func()
-	OnInstallPlugin       func(id string)
-	OnTogglePlugin        func(id string, enabled bool)
-	OnRemovePlugin        func(id string)
-	OnApproveDeepLink     func(vktypes.PluginManifest)
-	OnDenyDeepLink        func()
-	OnSaveCookie          func(accountID, cookie string)
-	OnOpenWebLogin        func(account *AccountState)
-	OnSelectHoldPreset    func(holdID, holdName string)
-	OnStartRecordHotkey   func(isHold bool)
-	OnCancelRecordHotkey  func()
-	OnSelectMic           func(deviceID, deviceName string)
-	OnRefreshMics         func()
-	OnPreviewSound        func()
-	OnRequestPermission   func()
-	OnCheckPermission     func()
-	OnCompleteOnboarding  func()
+	OnPageChanged            func(SettingsPage)
+	OnSelectEngine           func(id string)
+	OnMultiChannelsChange    func(ids []string)
+	OnSettingsSync           func()
+	OnOpenAtLoginChanged     func(bool)
+	OnAlwaysShowFloatChanged func(bool)
+	OnThemeChanged           func(string)
+	OnStartCompare           func()
+	OnStopCompare            func()
+	OnInstallPlugin          func(id string)
+	OnTogglePlugin           func(id string, enabled bool)
+	OnRemovePlugin           func(id string)
+	OnApproveDeepLink        func(vktypes.PluginManifest)
+	OnDenyDeepLink           func()
+	OnSaveCookie             func(accountID, cookie string)
+	OnOpenWebLogin           func(account *AccountState)
+	OnSelectHoldPreset       func(holdID, holdName string)
+	OnStartRecordHotkey      func(isHold bool)
+	OnCancelRecordHotkey     func()
+	OnSelectMic              func(deviceID, deviceName string)
+	OnRefreshMics            func()
+	OnPreviewSound           func()
+	OnRequestPermission      func()
+	OnCheckPermission        func()
+	OnCompleteOnboarding     func()
 }
 
 // NewSettingsState initializes all Settings & Onboarding signals with safe defaults.
@@ -537,6 +539,7 @@ func NewSettingsState() *SettingsState {
 		StripPunctuation:  ui.NewSignal(false),
 		AddTrailing:       ui.NewSignal(false),
 		OpenAtLogin:       ui.NewSignal(false),
+		AlwaysShowFloat:   ui.NewSignal(true),
 		Theme:             ui.NewSignal("system"),
 	}
 }
@@ -1703,6 +1706,19 @@ func renderGeneral(state *SettingsState, pal settingsPalette) {
 				ui.Button("应用开机自启").Style(pal.BtnStyle).OnClick(func() {
 					if state.OnOpenAtLoginChanged != nil {
 						state.OnOpenAtLoginChanged(state.OpenAtLogin.Peek())
+					} else {
+						state.notifySync()
+					}
+				})
+			})
+			ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
+			ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+				ui.Box().Style(s.Of(s.Grow(1), s.MinWidth(0))).Children(func() {
+					themedSwitchDesc(state.AlwaysShowFloat, "常驻桌面悬浮胶囊", "空闲时保持极简可拖拽悬浮胶囊（不抢光标），点击直接开录或打开设置。", pal)
+				})
+				ui.Button("应用悬浮窗").Style(s.Of(s.NoShrink(true), pal.BtnStyle)).OnClick(func() {
+					if state.OnAlwaysShowFloatChanged != nil {
+						state.OnAlwaysShowFloatChanged(state.AlwaysShowFloat.Peek())
 					} else {
 						state.notifySync()
 					}

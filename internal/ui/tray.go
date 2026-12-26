@@ -12,6 +12,8 @@ import (
 type TrayCallbacks struct {
 	OnSelectChannel func(id string)
 	OnSelectMic     func(deviceID, deviceName string)
+	AlwaysShowFloat bool
+	OnToggleFloat   func(show bool)
 	OnTogglePause   func(paused bool)
 	OnReload        func()
 	OnOpenSettings  func()
@@ -94,6 +96,16 @@ func BuildTrayMenu(
 		&mygo.MenuItem{
 			Label:   micTitle,
 			Submenu: micSub,
+		},
+		&mygo.MenuItem{
+			Label:   "常驻悬浮胶囊",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: cb.AlwaysShowFloat,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				if cb.OnToggleFloat != nil {
+					cb.OnToggleFloat(!cb.AlwaysShowFloat)
+				}
+			},
 		},
 		&mygo.MenuItem{
 			Label:   "暂停监听",

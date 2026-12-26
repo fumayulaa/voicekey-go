@@ -278,3 +278,34 @@ func TestOnboardingSetupFlowAllSteps(t *testing.T) {
 		t.Fatalf("Onboarding flow had untracked signal reads: %v", got)
 	}
 }
+
+func TestFloatPillViewInteractionsAndNoUntrackedReads(t *testing.T) {
+	st := NewFloatPillState()
+	st.ChannelLabel.Set("豆包语音")
+	toggled := 0
+	opened := 0
+	st.OnToggleDictation = func() { toggled++ }
+	st.OnOpenSettings = func() { opened++ }
+
+	tr := mygoui.NewTester(FloatPillView(st), FloatPillWidth, FloatPillHeight)
+	defer tr.Close()
+	tr.Frame()
+
+	if err := tr.Click("豆包语音"); err != nil {
+		t.Fatalf("click float pill center failed: %v", err)
+	}
+	if err := tr.Click("⚙"); err != nil {
+		t.Fatalf("click float pill settings failed: %v", err)
+	}
+	if toggled != 1 || opened != 1 {
+		t.Fatalf("expected toggled=1 opened=1, got %d/%d", toggled, opened)
+	}
+	st.Recording.Set(true)
+	tr.Frame()
+	if _, ok := tr.Find("聆听中…"); !ok {
+		t.Fatal("expected recording label in FloatPillView")
+	}
+	if got := tr.Untracked(); len(got) > 0 {
+		t.Fatalf("FloatPillView had untracked signal reads: %v", got)
+	}
+}
