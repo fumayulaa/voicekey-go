@@ -476,6 +476,7 @@ type SettingsState struct {
 	OnRefreshMics         func()
 	OnPreviewSound        func()
 	OnRequestPermission   func()
+	OnCheckPermission     func()
 	OnCompleteOnboarding  func()
 }
 
@@ -761,18 +762,37 @@ func SettingsView(state *SettingsState) func() {
 }
 
 func renderOnboarding(state *SettingsState, pal settingsPalette) {
-	ui.Text("首次使用向导").Style(pal.PageTitleStyle)
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(2))).Children(func() {
+		ui.Text("快速上手与权限引导").Style(pal.PageTitleStyle)
+		ui.Text("3 步完成系统授权、麦克风检测与首次试说").Style(pal.MutedStyle)
+	})
+
 	step := state.OnboardingStep.Get()
-	ui.Row().Style(s.Of(s.Wrap(true), s.Gap(8))).Children(func() {
-		labels := []string{"1. 权限", "2. 麦克风电平", "3. 试说体验"}
-		for i, l := range labels {
-			idx := i
-			st := pal.BtnStyle
-			if step == idx {
-				st = pal.PrimaryBtnStyle
+	permGranted := state.PermGranted.Get()
+
+	// Modern 3-step progress bar with status badges.
+	ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Align(s.Center))).Children(func() {
+		steps := []struct {
+			idx   int
+			label string
+			done  bool
+		}{
+			{0, "1. 权限授权", permGranted && step > 0},
+			{1, "2. 麦克风检测", step > 1},
+			{2, "3. 试说上手", false},
+		}
+		for _, stItem := range steps {
+			it := stItem
+			btnSt := pal.BtnStyle
+			displayLabel := it.label
+			if it.done {
+				displayLabel = "✓ " + it.label
+				btnSt = s.Of(pal.BtnStyle, s.Background(pal.SuccessBg), s.TextColor(pal.Success))
+			} else if step == it.idx {
+				btnSt = pal.PrimaryBtnStyle
 			}
-			ui.Button(l).Style(st).OnClick(func() {
-				state.OnboardingStep.Set(idx)
+			ui.Button(displayLabel).Style(btnSt).OnClick(func() {
+				state.OnboardingStep.Set(it.idx)
 				if state.OnPageChanged != nil {
 					state.OnPageChanged(PageOnboarding)
 				}
@@ -783,36 +803,114 @@ func renderOnboarding(state *SettingsState, pal settingsPalette) {
 	ui.Box().Style(pal.CardStyle).Children(func() {
 		switch step {
 		case 0:
+			mics := state.AvailableMics.Get()
+			curMicID := state.SelectedMicID.Get()
+			activeMicName, _, _ := resolveActiveMicInfo(mics, curMicID)
 			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(12))).Children(func() {
-				ui.Text("系统权限检查").Style(pal.SectionTitle)
-				ui.Text(func() string {
-					if state.PermGranted.Get() {
-						return "全局键盘钩子、辅助功能与麦克风权限已就绪"
+				// Row 1: Accessibility / Global Hotkey Permission
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(10), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(4))).Children(func() {
+						ui.Row().Style(s.Of(s.Wrap(true), s.Gap(8), s.Align(s.Center))).Children(func() {
+							ui.Text("辅助功能与全局快捷键").Style(pal.SectionTitle)
+							badgeTxt := "待授权"
+							badgeCol := pal.WarnText
+							badgeBg := pal.WarnBg
+							if permGranted {
+								badgeTxt = "✓ 已授权"
+								badgeCol = pal.Success
+								badgeBg = pal.SuccessBg
+							}
+							ui.Box().Style(s.Of(s.PaddingX(8), s.PaddingY(2), s.Radius(6), s.Background(badgeBg))).Children(func() {
+								ui.Text(badgeTxt).Style(s.Of(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(badgeCol)))
+							})
+						})
+						ui.Text("用于监听全局快捷键并将识别文本实时注入当前光标位置（在系统设置中勾选后将自动检测生效）。").Style(pal.MutedStyle)
+					})
+
+					if !permGranted {
+						ui.Row().Style(s.Of(s.NoShrink(true), s.Gap(6), s.Align(s.Center))).Children(func() {
+							ui.Button("前往系统设置授权").Style(pal.PrimaryBtnStyle).OnClick(func() {
+								if state.OnRequestPermission != nil {
+									state.OnRequestPermission()
+								}
+							})
+							ui.Button("重新检测").Style(pal.BtnStyle).OnClick(func() {
+								if state.OnCheckPermission != nil {
+									state.OnCheckPermission()
+								} else if state.OnRequestPermission != nil {
+									state.OnRequestPermission()
+								}
+							})
+						})
 					}
-					return "请授予辅助功能 / 全局快捷键与麦克风权限"
-				}).Style(pal.MutedStyle)
-				ui.Row().Style(s.Of(s.Wrap(true), s.Gap(8))).Children(func() {
-					ui.Button("重新检测权限").Style(pal.BtnStyle).OnClick(func() {
-						if state.OnRequestPermission != nil {
-							state.OnRequestPermission()
+				})
+
+				ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
+
+				// Row 2: Microphone Readiness
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(10), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(4))).Children(func() {
+						ui.Row().Style(s.Of(s.Wrap(true), s.Gap(8), s.Align(s.Center))).Children(func() {
+							ui.Text("麦克风音频采集").Style(pal.SectionTitle)
+							micBadge := "默认设备"
+							if len(mics) > 0 {
+								micBadge = fmt.Sprintf("✓ 已检测到 %d 个设备", len(mics))
+							}
+							ui.Box().Style(s.Of(s.PaddingX(8), s.PaddingY(2), s.Radius(6), s.Background(pal.SuccessBg))).Children(func() {
+								ui.Text(micBadge).Style(s.Of(s.FontSize(11.5), s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.TextColor(pal.Success)))
+							})
+						})
+						ui.Text("当前设备：" + activeMicName + " · 首次录音若弹出系统麦克风授权窗请点击允许。").Style(pal.MutedStyle)
+					})
+				})
+
+				ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
+
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+					if permGranted {
+						ui.Text("系统权限已就绪，可以继续检测麦克风收音。").Style(s.Of(s.FontSize(12), s.TextColor(pal.Success)))
+					} else {
+						ui.Text("提示：也可先继续下一步测试麦克风，稍后再完成辅助功能授权。").Style(pal.MutedStyle)
+					}
+					nextSt := pal.PrimaryBtnStyle
+					if !permGranted {
+						nextSt = pal.BtnStyle
+					}
+					ui.Button("下一步：麦克风检测").Style(nextSt).OnClick(func() {
+						state.OnboardingStep.Set(1)
+						if state.OnPageChanged != nil {
+							state.OnPageChanged(PageOnboarding)
 						}
 					})
-					ui.Button("下一步：麦克风电平").
-						Style(pal.PrimaryBtnStyle).
-						OnClick(func() {
-							state.OnboardingStep.Set(1)
-							if state.OnPageChanged != nil {
-								state.OnPageChanged(PageOnboarding)
-							}
-						})
 				})
 			})
+
 		case 1:
+			mics := state.AvailableMics.Get()
+			curMicID := state.SelectedMicID.Get()
+			activeMicName, _, _ := resolveActiveMicInfo(mics, curMicID)
 			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(12))).Children(func() {
-				ui.Text("请对着麦克风说话以检测输入电平").Style(pal.SectionTitle)
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+						ui.Text("请对着麦克风说话以检测输入电平").Style(pal.SectionTitle)
+						ui.Text("当前收音设备：" + activeMicName).Style(pal.MutedStyle)
+					})
+					ui.Button("切换麦克风").Style(s.Of(s.NoShrink(true), pal.BtnStyle)).OnClick(func() {
+						state.ActivePage.Set(PageAudio)
+						if state.OnPageChanged != nil {
+							state.OnPageChanged(PageAudio)
+						}
+					})
+				})
 				renderMeterBars(state.MicLevel, pal.TrackBg)
-				ui.Text("说话时电平条随音量跳动即表示麦克风收音正常").Style(pal.MutedStyle)
-				ui.Row().Style(s.Of(s.Wrap(true), s.Gap(8))).Children(func() {
+				ui.Dynamic(func() {
+					if state.MicLevel.Get() > 0.08 {
+						ui.Text("● 已检测到声音输入，麦克风收音正常").Style(s.Of(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(pal.Success)))
+					} else {
+						ui.Text("说话时电平条随音量跳动即表示麦克风收音正常").Style(pal.MutedStyle)
+					}
+				})
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
 					ui.Button("上一步").Style(pal.BtnStyle).OnClick(func() {
 						state.OnboardingStep.Set(0)
 						if state.OnPageChanged != nil {
@@ -829,27 +927,57 @@ func renderOnboarding(state *SettingsState, pal settingsPalette) {
 						})
 				})
 			})
+
 		default:
 			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(12))).Children(func() {
-				ui.Text(func() string {
-					return fmt.Sprintf("试说体验：长按 %s 或点按 %s 说话", state.HoldKeyName.Get(), state.TapKeyName.Get())
-				}).Style(pal.SectionTitle)
-				ui.Text(func() string {
-					if t := state.TryText.Get(); t != "" {
-						return t
-					}
-					return "等待您的第一次语音输入..."
-				}).Style(pal.MutedStyle)
-				ui.Row().Style(s.Of(s.Wrap(true), s.Gap(8))).Children(func() {
+				ui.Text("试说一句话，体验实时语音输入").Style(pal.SectionTitle)
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Align(s.Center))).Children(func() {
+					ui.Text("长按说话").Style(pal.MutedStyle)
+					ui.Box().Style(pal.KeycapStyle).Children(func() {
+						ui.Text(func() string { return state.HoldKeyName.Get() }).
+							Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(pal.TextMain), s.SingleLine(true)))
+					})
+					ui.Text("·  点按开关").Style(pal.MutedStyle)
+					ui.Box().Style(pal.KeycapStyle).Children(func() {
+						ui.Text(func() string { return state.TapKeyName.Get() }).
+							Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(pal.TextMain), s.SingleLine(true)))
+					})
+				})
+
+				ui.Box().
+					Style(s.Of(
+						s.Width(s.Fill),
+						s.Padding(12),
+						s.Radius(10),
+						s.Background(pal.InputBg),
+						s.BorderWidth(1),
+						s.BorderColor(pal.Border),
+					)).
+					Children(func() {
+						ui.Dynamic(func() {
+							if t := state.TryText.Get(); t != "" {
+								ui.Text(t).Style(pal.BodyStyle)
+							} else {
+								ui.Text("按下上方快捷键说一句「你好，VoiceKey」，识别结果会实时显示在这里…").Style(pal.MutedStyle)
+							}
+						})
+					})
+
+				themedSwitch(state.OpenAtLogin, "开机自动启动 VoiceKey", pal)
+
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
 					ui.Button("上一步").Style(pal.BtnStyle).OnClick(func() {
 						state.OnboardingStep.Set(1)
 						if state.OnPageChanged != nil {
 							state.OnPageChanged(PageOnboarding)
 						}
 					})
-					ui.Button("完成向导并保存").
+					ui.Button("完成设置并开始使用").
 						Style(pal.PrimaryBtnStyle).
 						OnClick(func() {
+							if state.OnOpenAtLoginChanged != nil {
+								state.OnOpenAtLoginChanged(state.OpenAtLogin.Peek())
+							}
 							state.ActivePage.Set(PageRecognize)
 							if state.OnCompleteOnboarding != nil {
 								state.OnCompleteOnboarding()

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -114,11 +115,11 @@ type darwinSymbols struct {
 	kCFRunLoopCommonModes         uintptr
 
 	// Accessibility / Carbon
-	axIsProcessTrusted             func() bool
-	axUIElementCreateSystemWide    func() uintptr
-	axUIElementCopyAttributeValue  func(elem uintptr, attr uintptr, value *uintptr) int32
-	axValueGetValue                func(val uintptr, valType int32, outPtr uintptr) bool
-	isSecureEventInputEnabled      func() bool
+	axIsProcessTrusted            func() bool
+	axUIElementCreateSystemWide   func() uintptr
+	axUIElementCopyAttributeValue func(elem uintptr, attr uintptr, value *uintptr) int32
+	axValueGetValue               func(val uintptr, valType int32, outPtr uintptr) bool
+	isSecureEventInputEnabled     func() bool
 
 	// ObjC runtime (AppKit NSPasteboard + NSWorkspace + NSRunningApplication)
 	objcGetClass           func(name string) uintptr
@@ -755,6 +756,10 @@ func (b *darwinBackend) IsAccessibilityGranted() bool {
 }
 
 func (b *darwinBackend) RequestAccessibility() bool {
+	if b.IsAccessibilityGranted() {
+		return true
+	}
+	_ = exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").Start()
 	return b.IsAccessibilityGranted()
 }
 

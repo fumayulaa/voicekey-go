@@ -221,3 +221,60 @@ func TestSettingsThemeSystemLightDarkAndTrayTooltip(t *testing.T) {
 		t.Fatalf("SettingsView theme cycle had untracked signal reads: %v", got)
 	}
 }
+
+func TestOnboardingSetupFlowAllSteps(t *testing.T) {
+	st := NewSettingsState()
+	st.ActivePage.Set(PageOnboarding)
+	st.OnboardingStep.Set(0)
+	st.PermGranted.Set(false)
+
+	reqCount := 0
+	checkCount := 0
+	completed := false
+	st.OnRequestPermission = func() { reqCount++ }
+	st.OnCheckPermission = func() {
+		checkCount++
+		st.PermGranted.Set(true)
+	}
+	st.OnCompleteOnboarding = func() { completed = true }
+
+	tr := mygoui.NewTester(SettingsView(st), SettingsWidth, SettingsHeight)
+	defer tr.Close()
+	tr.Frame()
+
+	if err := tr.Click("前往系统设置授权"); err != nil {
+		t.Fatalf("click request permission failed: %v", err)
+	}
+	if reqCount != 1 {
+		t.Fatalf("expected reqCount=1, got %d", reqCount)
+	}
+	if err := tr.Click("重新检测"); err != nil {
+		t.Fatalf("click recheck permission failed: %v", err)
+	}
+	tr.Frame()
+	if checkCount != 1 || !st.PermGranted.Peek() {
+		t.Fatalf("expected checkCount=1 and PermGranted=true, got %d/%v", checkCount, st.PermGranted.Peek())
+	}
+	if err := tr.Click("下一步：麦克风检测"); err != nil {
+		t.Fatalf("advance to step 1 failed: %v", err)
+	}
+	st.MicLevel.Set(0.42)
+	tr.Frame()
+	if _, ok := tr.Find("● 已检测到声音输入，麦克风收音正常"); !ok {
+		t.Fatal("expected live mic detected status text in step 1")
+	}
+	if err := tr.Click("下一步：试说体验"); err != nil {
+		t.Fatalf("advance to step 2 failed: %v", err)
+	}
+	st.TryText.Set("你好，VoiceKey 试说成功")
+	tr.Frame()
+	if err := tr.Click("完成设置并开始使用"); err != nil {
+		t.Fatalf("complete onboarding failed: %v", err)
+	}
+	if !completed || st.ActivePage.Peek() != PageRecognize {
+		t.Fatalf("expected completed=true and PageRecognize, got %v/%v", completed, st.ActivePage.Peek())
+	}
+	if got := tr.Untracked(); len(got) > 0 {
+		t.Fatalf("Onboarding flow had untracked signal reads: %v", got)
+	}
+}

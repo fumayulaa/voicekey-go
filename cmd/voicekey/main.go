@@ -1415,6 +1415,28 @@ func runDesktopApp(args []string) error {
 			granted := backend.RequestAccessibility()
 			settingsState.PermGranted.Set(granted)
 		}
+		settingsState.OnCheckPermission = func() {
+			settingsState.PermGranted.Set(backend.IsAccessibilityGranted())
+		}
+		go func() {
+			ticker := time.NewTicker(1500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-appCtx.Done():
+					return
+				case <-ticker.C:
+					if settingsWin == nil || !settingsWin.IsVisible() || settingsState.PermGranted.Peek() {
+						continue
+					}
+					if backend.IsAccessibilityGranted() {
+						settingsWin.Update(func() {
+							settingsState.PermGranted.Set(true)
+						})
+					}
+				}
+			}
+		}()
 		settingsState.OnCompleteOnboarding = func() {
 			stopMeter()
 			applyAndSaveSettings(func(s *settings.Settings) {
