@@ -489,8 +489,9 @@ type SettingsState struct {
 	SelectedMicID   *ui.Signal[string]
 	AvailableMics   *ui.Signal[[]audio.DeviceInfo]
 	SoundEnabled    *ui.Signal[bool]
-	VolumeDucking   *ui.Signal[bool]
-	VolumeReduction *ui.Signal[float64]
+	VolumeDucking    *ui.Signal[bool]
+	VolumeReduction  *ui.Signal[float64]
+	VoicePrivacyMode *ui.Signal[string] // off | standard | strong
 
 	// Output
 	PasteFallback     *ui.Signal[bool]
@@ -593,6 +594,7 @@ func NewSettingsState() *SettingsState {
 		SoundEnabled:      ui.NewSignal(false),
 		VolumeDucking:     ui.NewSignal(false),
 		VolumeReduction:   ui.NewSignal[float64](70),
+		VoicePrivacyMode:  ui.NewSignal(settings.VoicePrivacyStandard),
 		PasteFallback:     ui.NewSignal(true),
 		StripPunctuation:  ui.NewSignal(false),
 		AddTrailing:       ui.NewSignal(false),
@@ -1742,6 +1744,35 @@ func renderAudio(state *SettingsState, pal settingsPalette) {
 			})
 			watchFloatDebounced(state.VolumeReduction, 200*time.Millisecond, func(float64) { state.notifySync() })
 			ui.Slider(state.VolumeReduction, 20, 100)
+			ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(pal.Border)))
+			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
+				ui.Text("云端声纹脱敏（语音隐私保护）").Style(pal.BodyStyle)
+				ui.Text("仅对发往云端 ASR 的音频做每次会话随机化同向音高+McAdams 共振峰变换，保护声纹且不影响语义精度；本地离线引擎与本机原文记录不受影响。").Style(pal.MutedStyle)
+				ui.Dynamic(func() {
+					curMode := state.VoicePrivacyMode.Get()
+					opts := []struct {
+						id    string
+						label string
+					}{
+						{settings.VoicePrivacyOff, "关闭（原声）"},
+						{settings.VoicePrivacyStandard, "标准脱敏（推荐）"},
+						{settings.VoicePrivacyStrong, "强力脱敏"},
+					}
+					ui.Row().Style(s.Of(s.Width(s.Fill), s.Wrap(true), s.Gap(8))).Children(func() {
+						for _, opt := range opts {
+							o := opt
+							st := pal.BtnStyle
+							if curMode == o.id {
+								st = pal.PrimaryBtnStyle
+							}
+							ui.Button(o.label).Style(st).OnClick(func() {
+								state.VoicePrivacyMode.Set(o.id)
+								state.notifySync()
+							})
+						}
+					})
+				})
+			})
 		})
 	})
 }

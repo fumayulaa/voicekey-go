@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/fumayulaa/voicekey-go/internal/audio"
 	"github.com/fumayulaa/voicekey-go/internal/jev"
 )
 
@@ -114,6 +115,13 @@ const (
 	FocusChangePaste   = "paste"   // Paste directly into current window without secondary confirmation
 )
 
+// VoicePrivacyMode values control cloud-bound voiceprint anonymization.
+const (
+	VoicePrivacyOff      = audio.VoicePrivacyOff
+	VoicePrivacyStandard = audio.VoicePrivacyStandard
+	VoicePrivacyStrong   = audio.VoicePrivacyStrong
+)
+
 // Settings is 100% camelCase JSON compatible with app/src-tauri/src/settings.rs
 // and preserves extended desktop fields across round-trip saves.
 type Settings struct {
@@ -151,6 +159,7 @@ type Settings struct {
 	AddTrailingSpace         bool            `json:"addTrailingSpace"`
 	ForcePasteWithoutTarget  bool            `json:"forcePasteWithoutTarget"`
 	FocusChangeAction        string          `json:"focusChangeAction,omitempty"`
+	VoicePrivacyMode         string          `json:"voicePrivacyMode,omitempty"`
 	RoutingGroups            []RoutingGroup  `json:"routingGroups,omitempty"`
 }
 
@@ -186,6 +195,7 @@ func DefaultSettings() Settings {
 		Jev:                      jev.DefaultConfig(),
 		HistoryLimit:             200,
 		FocusChangeAction:        FocusChangeConfirm,
+		VoicePrivacyMode:         VoicePrivacyStandard,
 	}
 }
 
@@ -239,6 +249,7 @@ func (s *Settings) Sanitize() {
 	default:
 		s.FocusChangeAction = FocusChangeConfirm
 	}
+	s.VoicePrivacyMode = audio.NormalizeVoicePrivacyMode(s.VoicePrivacyMode)
 }
 
 // RetainedSystemVolumeFraction maps reduction percent to retained fraction (1 - percent/100).

@@ -237,6 +237,7 @@ func runTestBuiltin(args []string) error {
 	fast := fs.Bool("fast", false, "Stream frames without 20ms real-time sleep")
 	asJSON := fs.Bool("json", false, "Emit JSON result")
 	dataDir := fs.String("data-dir", "", "Override VoiceKey data directory")
+	anonymize := fs.String("anonymize", "off", "Cloud voiceprint anonymization mode: off | standard | strong")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -245,7 +246,7 @@ func runTestBuiltin(args []string) error {
 	}
 	rest := fs.Args()
 	if len(rest) < 2 {
-		return errors.New("usage: voicekey test-builtin [--fast] [--json] [--data-dir DIR] <provider-id> <sample.wav>")
+		return errors.New("usage: voicekey test-builtin [--fast] [--json] [--anonymize off|standard|strong] [--data-dir DIR] <provider-id> <sample.wav>")
 	}
 	providerID, wavPath := rest[0], rest[1]
 	dir := settings.DataDir()
@@ -312,6 +313,10 @@ func runTestBuiltin(args []string) error {
 		return err
 	}
 
+	var anon *audio.VoiceAnonymizer
+	if target.Manifest().Kind != "offline" && audio.NormalizeVoicePrivacyMode(*anonymize) != audio.VoicePrivacyOff {
+		anon = audio.NewVoiceAnonymizer(*anonymize)
+	}
 	leadFrames := spec.LeadSilenceMS / 20
 	var seq uint32
 	zeroPCM := make([]int16, 320)
@@ -352,6 +357,9 @@ func runTestBuiltin(args []string) error {
 			chunk = make([]int16, 320)
 			copy(chunk, samples[off:])
 		}
+		if anon != nil {
+			chunk = anon.ProcessFrame(chunk)
+		}
 		if err := pushPCM(chunk, end >= len(samples)); err != nil {
 			return err
 		}
@@ -366,15 +374,24 @@ func runTestBuiltin(args []string) error {
 	select {
 	case ev := <-doneCh:
 		elapsedMS := time.Since(start).Milliseconds()
+		anonMode := audio.VoicePrivacyOff
+		var anonSemi, anonAlpha float64
+		if anon != nil {
+			anonMode = anon.Mode()
+			anonSemi, anonAlpha = anon.Params()
+		}
 		if *asJSON {
 			return json.NewEncoder(os.Stdout).Encode(map[string]any{
-				"provider_id":      providerID,
-				"type":             ev.Type,
-				"text":             ev.Text,
-				"partials":         partialCount,
-				"first_partial_ms": firstPartialMS,
-				"error":            ev.Message,
-				"elapsed_ms":       elapsedMS,
+				"provider_id":         providerID,
+				"type":                ev.Type,
+				"text":                ev.Text,
+				"partials":            partialCount,
+				"first_partial_ms":    firstPartialMS,
+				"error":               ev.Message,
+				"elapsed_ms":          elapsedMS,
+				"anonymize_mode":      anonMode,
+				"anonymize_semitones": anonSemi,
+				"anonymize_alpha":     anonAlpha,
 			})
 		}
 		if ev.Type == vktypes.EventFinal {
@@ -490,6 +507,7 @@ func buildControllerSettings(cfg settings.Settings) controller.Settings {
 		StripPunctuation:        cfg.StripPunctuation,
 		AddTrailingSpace:        cfg.AddTrailingSpace,
 		FocusChangeAction:       cfg.FocusChangeAction,
+		VoicePrivacyMode:        cfg.VoicePrivacyMode,
 		ForcePasteWithoutTarget: cfg.ForcePasteWithoutTarget,
 		PostSpeechSilence:       time.Duration(cfg.Silence * float64(time.Second)),
 		FramePace:           0,
@@ -849,6 +867,7 @@ func runDesktopApp(args []string) error {
 	settingsState.SoundEnabled.Set(cfg.SoundEnabled)
 	settingsState.VolumeDucking.Set(cfg.LowerSystemVolume)
 	settingsState.VolumeReduction.Set(float64(cfg.LowerSystemVolumePercent))
+	settingsState.VoicePrivacyMode.Set(cfg.VoicePrivacyMode)
 	settingsState.PasteFallback.Set(cfg.ForcePasteWithoutTarget)
 	settingsState.StripPunctuation.Set(cfg.StripPunctuation)
 	settingsState.AddTrailing.Set(cfg.AddTrailingSpace)
@@ -1440,6 +1459,7 @@ func runDesktopApp(args []string) error {
 			"rows":                ctl.Rows(),
 			"selected":            ctl.SelectedIndex(),
 			"focus_change_action": curCfg.FocusChangeAction,
+			"voice_privacy_mode":  curCfg.VoicePrivacyMode,
 			"history_enabled":     curCfg.HistoryEnabled,
 			"pending_confirm":     pt != "",
 			"pending_text":        pt,
@@ -1505,6 +1525,7 @@ func runDesktopApp(args []string) error {
 			if settingsWin != nil {
 				settingsWin.Update(func() {
 					settingsState.FocusChangeAction.Set(latestCfg.FocusChangeAction)
+					settingsState.VoicePrivacyMode.Set(latestCfg.VoicePrivacyMode)
 					settingsState.HistoryEnabled.Set(latestCfg.HistoryEnabled)
 				})
 			}
@@ -1944,6 +1965,7 @@ func runDesktopApp(args []string) error {
 				s.SoundEnabled = settingsState.SoundEnabled.Peek()
 				s.LowerSystemVolume = settingsState.VolumeDucking.Peek()
 				s.LowerSystemVolumePercent = int(settingsState.VolumeReduction.Peek())
+				s.VoicePrivacyMode = settingsState.VoicePrivacyMode.Peek()
 				s.ForcePasteWithoutTarget = settingsState.PasteFallback.Peek()
 				s.StripPunctuation = settingsState.StripPunctuation.Peek()
 				s.AddTrailingSpace = settingsState.AddTrailing.Peek()

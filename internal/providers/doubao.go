@@ -245,10 +245,11 @@ type DoubaoProvider struct {
 
 func NewDoubaoProvider(dataDir string) *DoubaoProvider {
 	return &DoubaoProvider{
-		DataDir:      dataDir,
-		WSURL:        doubaoWSURL,
-		DeviceRegURL: doubaoDeviceRegURL,
-		HTTPClient:   sharedWSHTTPClient,
+		DataDir:            dataDir,
+		WSURL:              doubaoWSURL,
+		DeviceRegURL:       doubaoDeviceRegURL,
+		EnableASRThreePass: true,
+		HTTPClient:         sharedWSHTTPClient,
 	}
 }
 
@@ -266,7 +267,7 @@ func (p *DoubaoProvider) Manifest() vktypes.PluginManifest {
 			FrameMS:       20,
 			LeadSilenceMS: 200,
 			OpusApp:    vktypes.OpusAppVoIP,
-			Bitrate:    16000,
+			Bitrate:    24000,
 			Complexity: 5,
 		},
 		Auth: vktypes.AuthSpec{Type: "none"},

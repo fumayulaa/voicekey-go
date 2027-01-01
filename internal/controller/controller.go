@@ -74,8 +74,9 @@ const (
 )
 
 type bufferedFrame struct {
-	pcm   []int16
-	level float32
+	pcm      []int16
+	cloudPCM []int16
+	level    float32
 }
 
 // SlotOpusEncoder is a dedicated per-session-slot stateful Opus encoder instance.
@@ -208,6 +209,7 @@ type Settings struct {
 	StripPunctuation        bool
 	AddTrailingSpace        bool
 	FocusChangeAction       string
+	VoicePrivacyMode        string
 	ForcePasteWithoutTarget bool
 	PostSpeechSilence       time.Duration
 	NoSpeechTimeout     time.Duration
@@ -231,6 +233,7 @@ func DefaultSettings() Settings {
 		HoldKeyLabel:      "右 Alt",
 		TapKeyLabel:       "右 Ctrl",
 		FocusChangeAction: FocusChangeConfirm,
+		VoicePrivacyMode:  audio.VoicePrivacyOff,
 	}
 }
 
@@ -263,6 +266,11 @@ func (s *Settings) sanitize() {
 		s.FocusChangeAction = FocusChangePaste
 	default:
 		s.FocusChangeAction = FocusChangeConfirm
+	}
+	if strings.TrimSpace(s.VoicePrivacyMode) == "" {
+		s.VoicePrivacyMode = audio.VoicePrivacyOff
+	} else {
+		s.VoicePrivacyMode = audio.NormalizeVoicePrivacyMode(s.VoicePrivacyMode)
 	}
 }
 
@@ -305,8 +313,9 @@ type slotStream struct {
 }
 
 type readyFrame struct {
-	pcm []int16
-	seq uint32
+	pcm      []int16
+	cloudPCM []int16
+	seq      uint32
 }
 
 func (st *slotStream) closeLiveChLocked() {
@@ -342,6 +351,7 @@ type Controller struct {
 	providerOrd    []string
 	settings       Settings
 	callbacks      Callbacks
+	cloudAnon      *audio.VoiceAnonymizer
 
 	mode              Mode
 	phase             capturePhase
@@ -1202,14 +1212,27 @@ func (c *Controller) selectProvidersLocked(all bool) []vktypes.Provider {
 	return nil
 }
 
-func makeBufferedPreroll(prerollFrames [][]int16) []bufferedFrame {
+func hasCloudProvider(targets []vktypes.Provider) bool {
+	for _, p := range targets {
+		if p != nil && p.Manifest().Kind != "offline" {
+			return true
+		}
+	}
+	return false
+}
+
+func makeBufferedPreroll(prerollFrames [][]int16, anon *audio.VoiceAnonymizer) []bufferedFrame {
 	if len(prerollFrames) == 0 {
 		return nil
 	}
 	out := make([]bufferedFrame, len(prerollFrames))
 	for i, pf := range prerollFrames {
 		lvl, _ := audio.ComputeLevelDBFS(pf)
-		out[i] = bufferedFrame{pcm: pf, level: lvl}
+		var cloudPCM []int16
+		if anon != nil {
+			cloudPCM = anon.ProcessFrame(pf)
+		}
+		out[i] = bufferedFrame{pcm: pf, cloudPCM: cloudPCM, level: lvl}
 	}
 	return out
 }
@@ -1256,7 +1279,12 @@ func (c *Controller) startLocked(ctx context.Context, mode Mode, targets []vktyp
 	c.rows = make([]CandidateRow, len(targets))
 	c.sessions = make([]sessionSlot, len(targets))
 
-	initBuf := makeBufferedPreroll(c.preroll.Drain())
+	if hasCloudProvider(targets) {
+		c.cloudAnon = audio.NewVoiceAnonymizer(c.settings.VoicePrivacyMode)
+	} else {
+		c.cloudAnon = nil
+	}
+	initBuf := makeBufferedPreroll(c.preroll.Drain(), c.cloudAnon)
 
 	if c.backend != nil {
 		c.frontApp = c.backend.FrontApplication()
@@ -1377,7 +1405,18 @@ func (c *Controller) resumeLocked(ctx context.Context, autoStop bool) error {
 		c.ducker.Configure(true, c.settings.VolumeFraction)
 	}
 
-	initBuf := makeBufferedPreroll(c.preroll.Drain())
+	activeProviders := make([]vktypes.Provider, 0, len(c.sessions))
+	for i := range c.sessions {
+		if c.rows[i].State != RowSkip && c.sessions[i].provider != nil {
+			activeProviders = append(activeProviders, c.sessions[i].provider)
+		}
+	}
+	if hasCloudProvider(activeProviders) {
+		c.cloudAnon = audio.NewVoiceAnonymizer(c.settings.VoicePrivacyMode)
+	} else {
+		c.cloudAnon = nil
+	}
+	initBuf := makeBufferedPreroll(c.preroll.Drain(), c.cloudAnon)
 
 	var prevSegStreams []*slotStream
 	var streams []*slotStream
@@ -1625,7 +1664,7 @@ func (c *Controller) dialAndFlushSlot(
 			return
 		}
 		curSeq++
-		if !c.sendPCMToStream(segCtx, gen, segID, st, zeroPCM, curSeq) {
+		if !c.sendPCMToStream(segCtx, gen, segID, st, zeroPCM, zeroPCM, curSeq) {
 			return
 		}
 	}
@@ -1671,7 +1710,7 @@ func (c *Controller) dialAndFlushSlot(
 				go func() {
 					defer close(st.workerDone)
 					for rf := range st.liveCh {
-						if !c.sendPCMToStream(segCtx, gen, segID, st, rf.pcm, rf.seq) {
+						if !c.sendPCMToStream(segCtx, gen, segID, st, rf.pcm, rf.cloudPCM, rf.seq) {
 							return
 						}
 					}
@@ -1695,7 +1734,7 @@ func (c *Controller) dialAndFlushSlot(
 				c.mu.Unlock()
 			}
 			curSeq++
-			if !c.sendPCMToStream(segCtx, gen, segID, st, bf.pcm, curSeq) {
+			if !c.sendPCMToStream(segCtx, gen, segID, st, bf.pcm, bf.cloudPCM, curSeq) {
 				return
 			}
 		}
@@ -1747,6 +1786,11 @@ func (c *Controller) dispatchLiveFrame(gen, segID uint64, pcm []int16, level flo
 		curText = ""
 	}
 
+	var cloudPCM []int16
+	if c.cloudAnon != nil {
+		cloudPCM = c.cloudAnon.ProcessFrame(pcm)
+	}
+
 	var readyList []readyDispatch
 	for i := range c.sessions {
 		st := c.sessions[i].stream
@@ -1754,13 +1798,13 @@ func (c *Controller) dispatchLiveFrame(gen, segID uint64, pcm []int16, level flo
 			continue
 		}
 		if !st.ready {
-			st.buf = append(st.buf, bufferedFrame{pcm: pcm, level: level})
+			st.buf = append(st.buf, bufferedFrame{pcm: pcm, cloudPCM: cloudPCM, level: level})
 			continue
 		}
 		st.nextSeq++
 		if st.asyncLive && !st.liveChClosed {
 			select {
-			case st.liveCh <- readyFrame{pcm: pcm, seq: st.nextSeq}:
+			case st.liveCh <- readyFrame{pcm: pcm, cloudPCM: cloudPCM, seq: st.nextSeq}:
 			default:
 			}
 		} else if !st.asyncLive {
@@ -1798,7 +1842,7 @@ func (c *Controller) dispatchLiveFrame(gen, segID uint64, pcm []int16, level flo
 	}
 
 	for _, item := range readyList {
-		c.sendPCMToStream(ctx, gen, segID, item.st, pcm, item.seq)
+		c.sendPCMToStream(ctx, gen, segID, item.st, pcm, cloudPCM, item.seq)
 	}
 
 	if shouldAutoStop {
@@ -1806,10 +1850,15 @@ func (c *Controller) dispatchLiveFrame(gen, segID uint64, pcm []int16, level flo
 	}
 }
 
-func (c *Controller) sendPCMToStream(ctx context.Context, gen, segID uint64, st *slotStream, pcm []int16, seq uint32) bool {
-	spec := st.provider.Manifest().Audio
-	pcmCopy := make([]int16, len(pcm))
-	copy(pcmCopy, pcm)
+func (c *Controller) sendPCMToStream(ctx context.Context, gen, segID uint64, st *slotStream, pcm, cloudPCM []int16, seq uint32) bool {
+	manifest := st.provider.Manifest()
+	spec := manifest.Audio
+	src := pcm
+	if manifest.Kind != "offline" && len(cloudPCM) > 0 {
+		src = cloudPCM
+	}
+	pcmCopy := make([]int16, len(src))
+	copy(pcmCopy, src)
 
 	frame := vktypes.EncodedFrame{
 		Seq:   seq,
