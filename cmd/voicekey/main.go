@@ -982,12 +982,16 @@ func runDesktopApp(args []string) error {
 					case snap.Err != "":
 						stage = "error_toast"
 					}
+					errCode := applog.NormalizeErrorCode(snap.Err)
+					if snap.PendingConfirm && (errCode == "" || errCode == "provider_error") {
+						errCode = "focus_changed"
+					}
 					appLog.Info("hud_transition",
 						slog.String("mode", snap.Mode.String()),
 						slog.String("stage", stage),
 						slog.Bool("pending_confirm", snap.PendingConfirm),
 						slog.Int("char_count", len([]rune(snap.Text))),
-						slog.String("error_code", applog.NormalizeErrorCode(snap.Err)),
+						slog.String("error_code", errCode),
 					)
 				}
 				syncHotkeyPicking()

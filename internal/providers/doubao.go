@@ -234,10 +234,13 @@ func (t *doubaoTranscript) update(rawJSON string) (string, bool) {
 
 // DoubaoProvider implements the Doubao IME streaming protobuf-over-WSS ASR provider.
 type DoubaoProvider struct {
-	DataDir      string
-	WSURL        string
-	DeviceRegURL string
-	HTTPClient   *http.Client
+	DataDir               string
+	WSURL                 string
+	DeviceRegURL          string
+	AppKey                string
+	EnableSpeechRejection bool
+	EnableASRThreePass    bool
+	HTTPClient            *http.Client
 }
 
 func NewDoubaoProvider(dataDir string) *DoubaoProvider {
@@ -278,7 +281,23 @@ func (p *DoubaoProvider) Init(cfg map[string]any, _ string) error {
 	if v := cfgString(cfg, "device_reg_url"); v != "" {
 		p.DeviceRegURL = v
 	}
+	if v := cfgString(cfg, "app_key"); v != "" {
+		p.AppKey = v
+	}
+	if v, ok := cfg["enable_speech_rejection"].(bool); ok {
+		p.EnableSpeechRejection = v
+	}
+	if v, ok := cfg["enable_asr_threepass"].(bool); ok {
+		p.EnableASRThreePass = v
+	}
 	return nil
+}
+
+func (p *DoubaoProvider) appKey() string {
+	if strings.TrimSpace(p.AppKey) != "" {
+		return strings.TrimSpace(p.AppKey)
+	}
+	return doubaoAppKey
 }
 
 func (p *DoubaoProvider) Prewarm(ctx context.Context) error {
@@ -424,7 +443,8 @@ func (p *DoubaoProvider) openConn(ctx context.Context) (*doubaoConn, error) {
 		p.resetDevice()
 		return nil, err
 	}
-	if err := conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(doubaoAppKey, "StartTask", "", nil, rid, 0)); err != nil {
+	appKey := p.appKey()
+	if err := conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(appKey, "StartTask", "", nil, rid, 0)); err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "start failed")
 		p.resetDevice()
 		return nil, err
@@ -437,17 +457,17 @@ func (p *DoubaoProvider) openConn(ctx context.Context) (*doubaoConn, error) {
 	sessionJSON, _ := json.Marshal(map[string]any{
 		"audio_info":              map[string]any{"channel": 1, "format": "speech_opus", "sample_rate": 16000},
 		"enable_punctuation":      true,
-		"enable_speech_rejection": true,
+		"enable_speech_rejection": p.EnableSpeechRejection,
 		"extra": map[string]any{
 			"app_name":             "oime",
 			"cell_compress_rate":   8,
 			"did":                  dev.DID,
-			"enable_asr_threepass": false,
+			"enable_asr_threepass": p.EnableASRThreePass,
 			"enable_asr_twopass":   true,
 			"input_mode":           "stream",
 		},
 	})
-	if err := conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(doubaoAppKey, "StartSession", string(sessionJSON), nil, rid, 0)); err != nil {
+	if err := conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(appKey, "StartSession", string(sessionJSON), nil, rid, 0)); err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "start session failed")
 		p.resetDevice()
 		return nil, err
@@ -585,7 +605,7 @@ func (s *doubaoSession) Finish(ctx context.Context) error {
 
 	meta := fmt.Sprintf(`{"extra":{},"timestamp_ms":%d}`, s.ts0+int64(idx)*20)
 	_ = dc.conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest("", "TaskRequest", meta, nil, dc.rid, doubaoFrameLast))
-	_ = dc.conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(doubaoAppKey, "FinishSession", "", nil, dc.rid, 0))
+	_ = dc.conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(s.p.appKey(), "FinishSession", "", nil, dc.rid, 0))
 
 	limit := time.Duration(float64(time.Second) * (10.0 + float64(idx)/200.0))
 	var outcome error
@@ -677,7 +697,7 @@ func (s *doubaoSession) replay(ctx context.Context, frames [][]byte) (string, er
 	}
 	meta := fmt.Sprintf(`{"extra":{},"timestamp_ms":%d}`, ts0+int64(len(frames))*20)
 	_ = dc.conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest("", "TaskRequest", meta, nil, dc.rid, doubaoFrameLast))
-	_ = dc.conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(doubaoAppKey, "FinishSession", "", nil, dc.rid, 0))
+	_ = dc.conn.Write(ctx, websocket.MessageBinary, doubaoEncodeRequest(s.p.appKey(), "FinishSession", "", nil, dc.rid, 0))
 
 	limit := time.Duration(float64(time.Second) * (10.0 + float64(len(frames))/200.0))
 	select {

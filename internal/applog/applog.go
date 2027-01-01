@@ -213,31 +213,31 @@ func NormalizeErrorCode(raw string) string {
 		return low
 	}
 	switch {
-	case strings.Contains(low, "empty transcript") || strings.Contains(low, "no speech"):
+	case strings.Contains(low, "empty transcript") || strings.Contains(low, "no speech") || strings.Contains(s, "未检测到语音") || strings.Contains(s, "识别为空") || strings.Contains(s, "无语音"):
 		return "empty_transcript"
-	case strings.Contains(low, "focus"):
+	case strings.Contains(low, "focus") || strings.Contains(s, "焦点") || strings.Contains(s, "目标窗口"):
 		return "focus_changed"
-	case strings.Contains(low, "rich content") || strings.Contains(low, "clipboard"):
+	case strings.Contains(low, "rich content") || strings.Contains(low, "clipboard") || strings.Contains(s, "剪贴板") || strings.Contains(s, "富文本"):
 		return "clipboard_error"
-	case strings.Contains(low, "uipi") || strings.Contains(low, "elevat"):
+	case strings.Contains(low, "uipi") || strings.Contains(low, "elevat") || strings.Contains(s, "管理员权限"):
 		return "uipi_blocked"
-	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline"):
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline") || strings.Contains(s, "超时"):
 		return "timeout"
-	case strings.Contains(low, "cancel"):
+	case strings.Contains(low, "cancel") || strings.Contains(s, "取消"):
 		return "canceled"
 	case strings.Contains(low, "401") || strings.Contains(low, "403") || strings.Contains(low, "unauthor") || strings.Contains(low, "auth"):
 		return "auth_error"
 	case strings.Contains(low, "429") || strings.Contains(low, "rate limit") || strings.Contains(low, "quota"):
 		return "rate_limited"
-	case strings.Contains(low, "permission") || strings.Contains(low, "access is denied") || strings.Contains(low, "accessibility"):
+	case strings.Contains(low, "permission") || strings.Contains(low, "access is denied") || strings.Contains(low, "accessibility") || strings.Contains(s, "辅助功能") || strings.Contains(s, "权限"):
 		return "permission_denied"
-	case strings.Contains(low, "audio") || strings.Contains(low, "microphone") || strings.Contains(low, "capture"):
+	case strings.Contains(low, "audio") || strings.Contains(low, "microphone") || strings.Contains(low, "capture") || strings.Contains(s, "麦克风"):
 		return "audio_error"
 	case strings.Contains(low, "ipc") || strings.Contains(low, "socket"):
 		return "ipc_error"
 	case strings.Contains(low, "executable") || strings.Contains(low, "spawn"):
 		return "spawn_failed"
-	case strings.Contains(low, "paste"):
+	case strings.Contains(low, "paste") || strings.Contains(s, "粘贴"):
 		return "paste_failed"
 	case strings.Contains(low, "dial") || strings.Contains(low, "dns") || strings.Contains(low, "connection") || strings.Contains(low, "eof") || strings.Contains(low, "network"):
 		return "network_error"
@@ -700,7 +700,7 @@ func (l *Logger) InspectStartupCrash() StartupAnomaly {
 		if sig != "" && sig != "unknown" {
 			lastCrashSig, lastCrashFrame = sig, frame
 		}
-	} else if !prev.CleanShutdown {
+	} else if !prev.CleanShutdown && prev.QuitSource != "session_ending" {
 		anomaly.Kind = "unclean_exit"
 		anomaly.DetectedAt = nowStr
 		lastAbnormal = "unclean_exit"

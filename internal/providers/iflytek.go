@@ -119,7 +119,7 @@ func iflyFrameJSON(status int, audio []byte, first bool) []byte {
 				"language": "zh_cn",
 				"domain":   "iat",
 				"accent":   "mandarin",
-				"vad_eos":  3000,
+				"eos":      3000,
 				"dwa":      "wpgs",
 				"nunum":    1,
 				"ptt":      1,

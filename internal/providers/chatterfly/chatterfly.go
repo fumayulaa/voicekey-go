@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
 	"encoding/base64"
@@ -16,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -185,7 +187,41 @@ func (p *Provider) Init(cfg map[string]any, auth string) error {
 	return nil
 }
 
-func (p *Provider) Prewarm(_ context.Context) error          { return nil }
+var sharedHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   false,
+		TLSClientConfig: &tls.Config{
+			ClientSessionCache: tls.NewLRUClientSessionCache(64),
+		},
+	},
+	Timeout: 10 * time.Second,
+}
+
+func (p *Provider) Prewarm(ctx context.Context) error {
+	u, err := url.Parse(p.WSURL)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	scheme := "https"
+	if u.Scheme == "ws" {
+		scheme = "http"
+	}
+	wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(wCtx, http.MethodHead, scheme+"://"+u.Host+"/", nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := sharedHTTPClient.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return nil
+}
 func (p *Provider) VerifyAuth(_ context.Context, _ string) error { return nil }
 func (p *Provider) Close() error                             { return nil }
 
@@ -210,11 +246,15 @@ func (p *Provider) StartSession(ctx context.Context, sessionID string, onEvent f
 		hdr.Set("Authorization", "Bearer "+token)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, p.WSURL, &websocket.DialOptions{HTTPHeader: hdr})
+	conn, _, err := websocket.Dial(dialCtx, p.WSURL, &websocket.DialOptions{
+		HTTPClient: sharedHTTPClient,
+		HTTPHeader: hdr,
+	})
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("chatterfly dial: %w", err)
 	}
+	conn.SetReadLimit(16 << 20)
 	if err := conn.Write(ctx, websocket.MessageText, []byte(sealed.Body)); err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "")
 		return nil, err

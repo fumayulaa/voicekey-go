@@ -545,3 +545,38 @@ func TestNewCrashClearsStaleFrameWhenUnmatched(t *testing.T) {
 		t.Fatalf("runtime_state.json carried over stale frame: %+v", st)
 	}
 }
+
+
+func TestNormalizeErrorCodeChineseAndSessionEnding(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"目标窗口已切换，请确认粘贴", "focus_changed"},
+		{"焦点变更待确认", "focus_changed"},
+		{"未检测到语音输入", "empty_transcript"},
+		{"剪贴板写入失败", "clipboard_error"},
+		{"缺少辅助功能权限", "permission_denied"},
+		{"操作超时", "timeout"},
+		{"用户取消听写", "canceled"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeErrorCode(tc.in); got != tc.want {
+			t.Fatalf("NormalizeErrorCode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	lg1 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", Commit: "test", BootID: "boot-se-1", PID: 101}})
+	_ = lg1.InspectStartupCrash()
+	lg1.SyncPostRunBaseline()
+	lg1.RecordQuitIntent("session_ending")
+	lg1.Close(2 * time.Second)
+
+	lg2 := Open(Options{Dir: dir, Build: BuildInfo{Version: "1.0.7", Commit: "test", BootID: "boot-se-2", PID: 102}})
+	defer lg2.Close(2 * time.Second)
+	anom := lg2.InspectStartupCrash()
+	if anom.Kind != "" {
+		t.Fatalf("expected no unclean_exit anomaly after session_ending quit intent, got %+v", anom)
+	}
+}
