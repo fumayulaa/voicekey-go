@@ -54,6 +54,11 @@ vkctl quit
    - 一份 `.wasm`（`GOOS=wasip1 GOARCH=wasm -buildmode=c-shared`）跨 macOS / Windows / Linux 全架构通吃，`wazero` AOT 编译缓存冷启毫秒级、单帧预算 `<0.5 ms`。
    - **零死锁单 Actor 并发模型 + 零文件挂载 + `manifest.net.allowed_hosts` 域名白名单与私网/云元数据 SSRF 拦截**。
    - 支持 `voicekey://plugin/add?repo=...&ref=...&sha256=...` Deep Link 强制权限确认弹窗，以及 `group/<id>`（`order` / `rotate` / `smart` / `weight` + 指数退避冷却）容灾路由组。
+5. **插件套插件（Plugin-in-Plugin）多配置引擎与 Android 零无障碍生态**
+   - 核心识别与音频 DSP（`internal/dsp`、`pkg/vkplugin`、`pkg/vkprofile`）100% 脱离桌面 UI 依赖，支持声明式 `profiles.json` 任意递归嵌套 `pipeline` / `parallel` / `failover` / `profile_ref`（含循环引用检测、512 帧异步预缓冲与干净静音不触发 20s 冷却保护）。
+   - **Android 16 16KB 页对齐 + ARM64 NEON 原生 `libopus`（`-tags nativeopus`）**：通过 `mobile/vkcore` C/JNI 共享库（`libvkcore.so`）赋能 `mobile/android`，坚守 **0 无障碍（AccessibilityService）、0 悬浮窗权限** 安全红线。
+   - **小企鹅 (`fcitx5`) 长按空格原生内嵌**：通过 AIDL `ExternalSpeechPluginService` 直连小企鹅长按空格通道（不占工具栏麦克风位），配套 ColorOS 系统定制输入法同款 39 柱高斯蓝声波覆层（`WaveLineView.java`）与按住说话/松手即上屏手势；同时保留独立多配置 `VoiceKeyImeService` 兜底面板。
+   - 架构拆解、构建部署、真机基准与后续接手路线图详见 [`docs/PLUGIN_AND_ANDROID_ARCH.md`](docs/PLUGIN_AND_ANDROID_ARCH.md) 与 [`mobile/android/README.md`](mobile/android/README.md)。
 
 ## 快速上手
 
@@ -105,11 +110,33 @@ vkctl quit
 ./voicekey plugin dev ./examples/plugins/mock-ws-asr
 ```
 
+### 4. 多配置 Profile CLI 与 Android / 小企鹅构建
+
+```bash
+# 查看、初始化、校验与实测多配置语音方案（privacy_dual / fast_qwen / high_privacy_strong / polish_dual）
+./voicekey profile list
+./voicekey profile init --file ./profiles.json
+./voicekey profile validate --file ./profiles.json
+./voicekey profile test --profile privacy_dual --wav ./sample_16k.wav --json
+
+# 编译 Android arm64-v8a 16KB 页对齐核心库（自动静态编译 ARM64 NEON libopus v1.5.2）
+./scripts/build-android-core.sh
+
+# 编译与单测 Android APK（完整指南与小企鹅长按空格补丁详见 mobile/android/README.md）
+cd mobile/android && gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+./scripts/patch-fcitx5-voicekey.sh <fcitx5-bibi-arm64.apk> <fcitx5-voicekey-signed.apk>
+```
+
 ## 仓库目录结构
 
-- `cmd/voicekey`：桌面原生主程序、`voicekey plugin` CLI、`doctor` 自检与内置 WAV 测试器
+- `cmd/voicekey`：桌面原生主程序、`voicekey plugin` / `voicekey profile` CLI、`doctor` 自检与内置 WAV 测试器
 - `cmd/vkctl`：轻量 JSON-RPC 2.0 本地控制客户端（适配 Linux Wayland 全局快捷键与脚本联动）
-- `internal/opus`：`wazero` + 内嵌 `libopus.wasm` 零 CGO 四模式位精确编码器
+- `internal/dsp`：纯 Go 流式音频 DSP（McAdams + WSOLA 声纹脱敏、RMS 电平），零桌面依赖
+- `internal/opus`：桌面端 `wazero` + `libopus.wasm` 零 CGO 四模式位精确编码器；Android 端 `-tags nativeopus` 静态链接 ARM64 NEON `libopus`
+- `pkg/vkplugin` & `pkg/vkprofile`：可递归嵌套的插件套插件编排引擎（`Pipeline`/`Parallel`/`Failover`/`OpenAIHTTP`）与声明式多配置 `profiles.json` 运行时
+- `mobile/vkcore`：跨端 C ABI + Android JNI 桥接层，产出 16KB 页对齐 `libvkcore.so`
+- `mobile/android`：Android 双形态宿主（`ExternalSpeechPluginService` / `FxliangVoiceInputProviderService` / `VoiceKeyRecognitionService` + 独立 `VoiceKeyImeService` + `fcitx5-integration/` ColorOS 覆层源码），详见 [`mobile/android/README.md`](mobile/android/README.md)
+- `docs/PLUGIN_AND_ANDROID_ARCH.md`：分层架构边界、AIDL 协议、真机基准数据与后续接手优化路线图
 - `internal/wasmhost`：VoiceKey WASM ABI v1 宿主运行时（`voicekey_host` 导入、SSRF 防护、64MiB 内存上限与 KV 隔离存储）
 - `pkg/wasmguest` & `examples/plugins/mock-ws-asr`：Go `wasip1` Reactor 插件 SDK 与可运行流式 WebSocket ASR 示例插件
 - `internal/pluginrt` & `internal/pluginmgr`：统一引擎注册表、`group/<id>` 故障转移路由组、`plugins.lock` 原子仓库、`.prev/` 单代回滚与 `voicekey-plugin` 社区市场检索
