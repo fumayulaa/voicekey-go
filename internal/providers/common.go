@@ -128,6 +128,13 @@ var sharedWSHTTPClient = &http.Client{
 	Timeout:   10 * time.Second,
 }
 
+// CloseIdleConnections releases idle outbound HTTP/TLS keep-alive sockets while
+// preserving the in-memory TLS session ticket cache for fast next-utterance resumption.
+func CloseIdleConnections() {
+	sharedWSTransport.CloseIdleConnections()
+	http.DefaultClient.CloseIdleConnections()
+}
+
 func dialWS(ctx context.Context, rawURL string, headers http.Header, subprotocols []string) (*websocket.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

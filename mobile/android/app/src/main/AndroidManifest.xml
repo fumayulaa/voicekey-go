@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
+        android:name=".VoiceKeyApp"
         android:allowBackup="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
@@ -51,6 +52,11 @@
                 <action android:name="android.speech.RecognitionService" />
             </intent-filter>
         </service>
+
+        <!-- Mode 1D: Passive Loopback WS/HTTP Bridge for Xime .xipk Plugins (0 WakeLock, non-exported) -->
+        <service
+            android:name=".plugin.LocalBridgeService"
+            android:exported="false" />
 
         <!-- Headless On-Device Diagnostic Service (not exported in release builds; debug manifest opts in) -->
         <service

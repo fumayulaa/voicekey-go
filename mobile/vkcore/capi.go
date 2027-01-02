@@ -254,3 +254,35 @@ func vk_session_cancel(sessionHandle C.int64_t) C.int32_t {
 	}
 	return 0
 }
+
+//export vk_bridge_start
+func vk_bridge_start(engineHandle C.int64_t, addr *C.char, token *C.char, errOut **C.char) *C.char {
+	a, tok := "", ""
+	if addr != nil {
+		a = C.GoString(addr)
+	}
+	if token != nil {
+		tok = C.GoString(token)
+	}
+	bound, err := defaultRuntime.StartLocalBridge(int64(engineHandle), a, tok)
+	if err != nil {
+		if errOut != nil {
+			*errOut = C.CString(err.Error())
+		}
+		return nil
+	}
+	return C.CString(bound)
+}
+
+//export vk_bridge_stop
+func vk_bridge_stop(engineHandle C.int64_t) C.int32_t {
+	if err := defaultRuntime.StopLocalBridge(int64(engineHandle)); err != nil {
+		return -1
+	}
+	return 0
+}
+
+//export vk_bridge_status
+func vk_bridge_status(engineHandle C.int64_t) *C.char {
+	return C.CString(defaultRuntime.LocalBridgeStatusJSON(int64(engineHandle)))
+}

@@ -190,3 +190,41 @@ JNIEXPORT jint JNICALL Java_com_voicekey_android_core_VkCoreBridge_nativeCancelS
     (void)env; (void)cls;
     return (jint)vk_session_cancel((int64_t)sessionHandle);
 }
+
+JNIEXPORT jstring JNICALL Java_com_voicekey_android_core_VkCoreBridge_nativeStartLocalBridge(
+    JNIEnv* env, jclass cls, jlong engineHandle, jstring jAddr, jstring jToken
+) {
+    (void)cls;
+    const char* addr = jAddr ? (*env)->GetStringUTFChars(env, jAddr, NULL) : "";
+    const char* token = jToken ? (*env)->GetStringUTFChars(env, jToken, NULL) : "";
+    char* err = NULL;
+    char* bound = vk_bridge_start((int64_t)engineHandle, (char*)addr, (char*)token, &err);
+    if (jAddr) (*env)->ReleaseStringUTFChars(env, jAddr, addr);
+    if (jToken) (*env)->ReleaseStringUTFChars(env, jToken, token);
+    if (err != NULL) {
+        vk_free_string(err);
+    }
+    if (bound == NULL) {
+        return (*env)->NewStringUTF(env, "");
+    }
+    jstring jBound = (*env)->NewStringUTF(env, bound);
+    vk_free_string(bound);
+    return jBound;
+}
+
+JNIEXPORT jint JNICALL Java_com_voicekey_android_core_VkCoreBridge_nativeStopLocalBridge(
+    JNIEnv* env, jclass cls, jlong engineHandle
+) {
+    (void)env; (void)cls;
+    return (jint)vk_bridge_stop((int64_t)engineHandle);
+}
+
+JNIEXPORT jstring JNICALL Java_com_voicekey_android_core_VkCoreBridge_nativeLocalBridgeStatus(
+    JNIEnv* env, jclass cls, jlong engineHandle
+) {
+    (void)cls;
+    char* out = vk_bridge_status((int64_t)engineHandle);
+    jstring jOut = (*env)->NewStringUTF(env, out ? out : "{\"running\":false}");
+    if (out) vk_free_string(out);
+    return jOut;
+}

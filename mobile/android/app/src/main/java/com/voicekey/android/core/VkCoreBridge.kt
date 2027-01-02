@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
 data class ProfileSummary(
@@ -143,6 +144,15 @@ object VkCoreBridge {
     @JvmStatic
     external fun nativeCancelSession(sessionHandle: Long): Int
 
+    @JvmStatic
+    external fun nativeStartLocalBridge(engineHandle: Long, addr: String, token: String): String
+
+    @JvmStatic
+    external fun nativeStopLocalBridge(engineHandle: Long): Int
+
+    @JvmStatic
+    external fun nativeLocalBridgeStatus(engineHandle: Long): String
+
     fun registerListener(sessionHandle: Long, listener: SessionListener) {
         listeners[sessionHandle] = listener
     }
@@ -185,8 +195,13 @@ object VkCoreBridge {
  * shared by the AIDL plugin services, minimal Voice IME, and configuration Activity.
  */
 object VoiceKeyRuntime {
+    const val DEFAULT_BRIDGE_PORT = 18766
+    const val DEFAULT_BRIDGE_ADDR = "127.0.0.1:$DEFAULT_BRIDGE_PORT"
+
     @Volatile
     private var engineHandle: Long = 0L
+    @Volatile
+    private var bridgeAddr: String = ""
     private lateinit var dataDir: File
 
     @Synchronized
@@ -265,4 +280,67 @@ object VoiceKeyRuntime {
         VkCoreBridge.unregisterListener(sessionHandle)
         return VkCoreBridge.nativeCancelSession(sessionHandle)
     }
+
+    @Synchronized
+    fun getOrCreateBridgeToken(context: Context): String {
+        val dir = File(context.applicationContext.filesDir, "voicekey").apply { mkdirs() }
+        val tokFile = File(dir, "bridge_token")
+        if (tokFile.isFile) {
+            val existing = runCatching { tokFile.readText().trim() }.getOrDefault("")
+            if (existing.length >= 32) return existing
+        }
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val hex = buildString(64) {
+            for (b in bytes) {
+                append(String.format("%02x", b.toInt() and 0xFF))
+            }
+        }
+        val tmp = File(dir, "bridge_token.tmp")
+        tmp.writeText("$hex\n")
+        tmp.setReadable(false, false)
+        tmp.setReadable(true, true)
+        tmp.setWritable(false, false)
+        tmp.setWritable(true, true)
+        if (!tmp.renameTo(tokFile)) {
+            tokFile.writeText("$hex\n")
+            tmp.delete()
+        }
+        tokFile.setReadable(false, false)
+        tokFile.setReadable(true, true)
+        tokFile.setWritable(false, false)
+        tokFile.setWritable(true, true)
+        return hex
+    }
+
+    @Synchronized
+    fun ensureLocalBridgeStarted(context: Context, port: Int = DEFAULT_BRIDGE_PORT): String {
+        if (bridgeAddr.isNotEmpty()) return bridgeAddr
+        val h = ensureInitialized(context)
+        if (h == 0L) return ""
+        val token = getOrCreateBridgeToken(context)
+        val addr = "127.0.0.1:$port"
+        val bound = VkCoreBridge.nativeStartLocalBridge(h, addr, token)
+        if (bound.isNotEmpty()) {
+            bridgeAddr = bound
+        }
+        return bridgeAddr
+    }
+
+    @Synchronized
+    fun stopLocalBridge() {
+        val h = engineHandle
+        if (h != 0L && bridgeAddr.isNotEmpty()) {
+            VkCoreBridge.nativeStopLocalBridge(h)
+        }
+        bridgeAddr = ""
+    }
+
+    fun getLocalBridgeStatusJson(): String {
+        val h = engineHandle
+        if (h == 0L) return """{"running":false}"""
+        return VkCoreBridge.nativeLocalBridgeStatus(h)
+    }
+
+    fun getLocalBridgeAddr(): String = bridgeAddr
 }

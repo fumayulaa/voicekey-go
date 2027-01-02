@@ -11,10 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
 	"github.com/fumayulaa/voicekey-go/internal/dsp"
+	"github.com/fumayulaa/voicekey-go/pkg/vkbridge"
 	"github.com/fumayulaa/voicekey-go/pkg/vkplugin"
 	"github.com/fumayulaa/voicekey-go/pkg/vkprofile"
 )
@@ -39,16 +42,20 @@ type managedSession struct {
 
 // HandleRuntime manages handle-indexed Engines and Sessions safely across FFI boundaries.
 type HandleRuntime struct {
-	mu       sync.RWMutex
-	nextID   atomic.Int64
-	engines  map[int64]*vkprofile.Engine
-	sessions map[int64]*managedSession
+	mu         sync.RWMutex
+	nextID     atomic.Int64
+	engines    map[int64]*vkprofile.Engine
+	engineDirs map[int64]string
+	bridges    map[int64]*vkbridge.Server
+	sessions   map[int64]*managedSession
 }
 
 func NewHandleRuntime() *HandleRuntime {
 	return &HandleRuntime{
-		engines:  make(map[int64]*vkprofile.Engine),
-		sessions: make(map[int64]*managedSession),
+		engines:    make(map[int64]*vkprofile.Engine),
+		engineDirs: make(map[int64]string),
+		bridges:    make(map[int64]*vkbridge.Server),
+		sessions:   make(map[int64]*managedSession),
 	}
 }
 
@@ -73,6 +80,7 @@ func (r *HandleRuntime) CreateEngine(dataDir, profilesJSON string, extraProvider
 	id := r.nextID.Add(1)
 	r.mu.Lock()
 	r.engines[id] = eng
+	r.engineDirs[id] = dataDir
 	r.mu.Unlock()
 	return id, nil
 }
@@ -80,14 +88,99 @@ func (r *HandleRuntime) CreateEngine(dataDir, profilesJSON string, extraProvider
 func (r *HandleRuntime) CloseEngine(handle int64) error {
 	r.mu.Lock()
 	eng, ok := r.engines[handle]
+	br := r.bridges[handle]
 	if ok {
 		delete(r.engines, handle)
+		delete(r.engineDirs, handle)
+		delete(r.bridges, handle)
 	}
 	r.mu.Unlock()
+	if br != nil {
+		_ = br.Close(context.Background())
+	}
 	if !ok {
 		return nil
 	}
 	return eng.Close()
+}
+
+func (r *HandleRuntime) StartLocalBridge(engineHandle int64, addr, token string) (string, error) {
+	r.mu.Lock()
+	eng, ok := r.engines[engineHandle]
+	dataDir := r.engineDirs[engineHandle]
+	existing := r.bridges[engineHandle]
+	r.mu.Unlock()
+	if !ok || eng == nil {
+		return "", fmt.Errorf("vkcore: invalid engine handle %d", engineHandle)
+	}
+	if existing != nil {
+		return existing.Addr(), nil
+	}
+	srv, err := vkbridge.Start(vkbridge.Config{
+		Addr:   addr,
+		Token:  token,
+		Engine: eng,
+		OnPersistBundle: func(raw []byte) {
+			if dataDir == "" {
+				return
+			}
+			_ = os.MkdirAll(dataDir, 0o700)
+			tmp := filepath.Join(dataDir, "profiles.json.tmp")
+			dst := filepath.Join(dataDir, "profiles.json")
+			if err := os.WriteFile(tmp, raw, 0o600); err == nil {
+				_ = os.Rename(tmp, dst)
+			}
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	r.mu.Lock()
+	if prev := r.bridges[engineHandle]; prev != nil {
+		r.mu.Unlock()
+		_ = srv.Close(context.Background())
+		return prev.Addr(), nil
+	}
+	r.bridges[engineHandle] = srv
+	r.mu.Unlock()
+	return srv.Addr(), nil
+}
+
+func (r *HandleRuntime) StopLocalBridge(engineHandle int64) error {
+	r.mu.Lock()
+	br := r.bridges[engineHandle]
+	delete(r.bridges, engineHandle)
+	r.mu.Unlock()
+	if br == nil {
+		return nil
+	}
+	return br.Close(context.Background())
+}
+
+func (r *HandleRuntime) LocalBridgeStatusJSON(engineHandle int64) string {
+	r.mu.RLock()
+	br := r.bridges[engineHandle]
+	eng := r.engines[engineHandle]
+	r.mu.RUnlock()
+	if br == nil {
+		return `{"running":false}`
+	}
+	activeProf := ""
+	if eng != nil {
+		activeProf = eng.ActiveProfileID()
+	}
+	b, err := json.Marshal(map[string]any{
+		"running":         true,
+		"addr":            br.Addr(),
+		"port":            br.Port(),
+		"active_profile":  activeProf,
+		"active_sessions": br.ActiveSessions(),
+		"idle_gc_runs":    br.IdleGCRuns(),
+	})
+	if err != nil {
+		return `{"running":false}`
+	}
+	return string(b)
 }
 
 func (r *HandleRuntime) getEngine(handle int64) (*vkprofile.Engine, error) {

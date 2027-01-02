@@ -76,8 +76,17 @@ gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 
 ```bash
 adb install -r -g mobile/android/app/build/outputs/apk/debug/app-debug.apk
-adb shell "pm grant com.voicekey.android android.permission.RECORD_AUDIO && dumpsys deviceidle whitelist +com.voicekey.android"
+adb shell "pm grant com.voicekey.android android.permission.RECORD_AUDIO \
+  && dumpsys deviceidle whitelist +com.voicekey.android \
+  && cmd appops set com.voicekey.android RUN_ANY_IN_BACKGROUND allow \
+  && am set-standby-bucket com.voicekey.android active"
 ```
+
+### 3.1.1 官方原版 `Xime v3.8.1+` 纯插件接入（零 Fork，推荐）
+
+1. 直接安装官方原版 `Xime-3.8.1-arm64-v8a.apk`（无需改写或重签宿主）；
+2. 启动 VoiceKey（或 `su -c 'am startservice -n com.voicekey.android/.plugin.LocalBridgeService'`），被动监听 `127.0.0.1:18766`（`0 WakeLock / 0 定时器 / 20s 闲时自动释放堆与保活连接`）；
+3. 使用 `xipm` 构建、测试并安装 `plugins/xime/voicekey-asr` 与 `plugins/xime/voicekey-panel` 两枚 `.xipk`（详见 `plugins/xime/README.md`），在 Xime 插件设置中粘贴 VoiceKey 首页的本机回环 Token 并授权 `127.0.0.1` 即可启用长按空格双路语音与工具栏热切/候选替换面板。
 
 > **ColorOS 16 提示**：若普通 `adb shell pm install` 触发系统安装确认卡住，在已 Root 设备上改用 `adb shell "su -c 'pm install -r -g /data/local/tmp/xxx.apk'"`。
 

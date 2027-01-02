@@ -2,6 +2,9 @@ package com.voicekey.android.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -70,6 +73,9 @@ class MainActivity : Activity() {
         requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         actionBar?.hide()
         VoiceKeyRuntime.ensureInitialized(this)
+        val bridgeAddr = VoiceKeyRuntime.ensureLocalBridgeStarted(this)
+        val bridgeToken = VoiceKeyRuntime.getOrCreateBridgeToken(this)
+        runCatching { startService(Intent(this, com.voicekey.android.plugin.LocalBridgeService::class.java)) }
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
@@ -194,6 +200,46 @@ class MainActivity : Activity() {
         actionRow.addView(imeSettingsBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
         sandboxCard.addView(actionRow)
         content.addView(sandboxCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(14)
+        })
+
+        // 2.5. Local Xime Plugin Loopback Bridge Card (127.0.0.1 + Token, 0 WakeLock)
+        val bridgeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(bgCard, 16, border)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val maskedToken = if (bridgeToken.length >= 12) {
+            "${bridgeToken.take(6)}••••••${bridgeToken.takeLast(4)}"
+        } else {
+            "••••••"
+        }
+        bridgeCard.addView(TextView(this).apply {
+            text = "Xime 插件本机回环桥接 · ${if (bridgeAddr.isNotEmpty()) "已监听 $bridgeAddr" else "未启动"}"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fgTitle)
+        })
+        bridgeCard.addView(TextView(this).apply {
+            text = "仅 127.0.0.1 · 强制 Token ($maskedToken) · 0 WakeLock · 0 轮询"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(fgSub)
+            setPadding(0, dp(3), 0, dp(8))
+        })
+        val copyTokBtn = Button(this).apply {
+            text = "复制本机回环 Token（粘贴到 Xime 插件设置）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(fgTitle)
+            background = cardBg(bgInput, 10, border)
+            isAllCaps = false
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("VoiceKey Bridge Token", bridgeToken))
+                statusBanner.text = "✓ 已复制本机回环 Token（仅本机 127.0.0.1 有效）"
+            }
+        }
+        bridgeCard.addView(copyTokBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)))
+        content.addView(bridgeCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(14)
         })
 
