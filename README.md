@@ -57,7 +57,7 @@ vkctl quit
 5. **插件套插件（Plugin-in-Plugin）多配置引擎与 Android 零无障碍生态**
    - 核心识别与音频 DSP（`internal/dsp`、`pkg/vkplugin`、`pkg/vkprofile`）100% 脱离桌面 UI 依赖，支持声明式 `profiles.json` 任意递归嵌套 `pipeline` / `parallel` / `failover` / `profile_ref`（含循环引用检测、512 帧异步预缓冲与干净静音不触发 20s 冷却保护）。
    - **Android 16 16KB 页对齐 + ARM64 NEON 原生 `libopus`（`-tags nativeopus`）**：通过 `mobile/vkcore` C/JNI 共享库（`libvkcore.so`）赋能 `mobile/android`，坚守 **0 无障碍（AccessibilityService）、0 悬浮窗权限** 安全红线。
-   - **官方原版 `Xime v3.8.1+` 纯插件零 Fork 接入**：新增 `pkg/vkbridge` + `LocalBridgeService` 本机回环 WS/HTTP 桥接（仅 `127.0.0.1:18766`、强制 256-bit 随机 Token 鉴权、裸 `16kHz PCM` 无二次 gzip、**0 `WAKE_LOCK` / 0 闲时定时器 / 20s 闲时自动归还堆与关闭外网保活连接**），配套 [`plugins/xime/`](plugins/xime/README.md) 中的 `voicekey-asr`（`speech`）与 `voicekey-panel`（`tool`）两枚 `.xipk` 插件，无需改动或重签官方原版 Xime。
+   - **官方原版 `Xime v3.8.1+` 纯插件零 Fork 接入**：新增 `pkg/vkbridge` + `LocalBridgeService` 本机回环 WS/HTTP 桥接（仅 `127.0.0.1:18766`、强制 256-bit 随机 Token 鉴权、裸 `16kHz PCM` 无二次 gzip、**0 `WAKE_LOCK` / 0 闲时定时器 / 20s 闲时自动归还堆与关闭外网保活连接**）；配套 `voicekey-asr` / `voicekey-panel` `.xipk` 插件、防冻结脚本与真机探针由独立单源仓库 [`fumayulaa/xime-voicekey`](https://github.com/fumayulaa/xime-voicekey) 维护。
    - **小企鹅 (`fcitx5`) 长按空格原生内嵌**：通过 AIDL `ExternalSpeechPluginService` 直连小企鹅长按空格通道（不占工具栏麦克风位），配套 ColorOS 系统定制输入法同款 39 柱高斯蓝声波覆层（`WaveLineView.java`）与按住说话/松手即上屏手势；同时保留独立多配置 `VoiceKeyImeService` 兜底面板。
    - 架构拆解、构建部署、真机基准与后续接手路线图详见 [`docs/PLUGIN_AND_ANDROID_ARCH.md`](docs/PLUGIN_AND_ANDROID_ARCH.md) 与 [`mobile/android/README.md`](mobile/android/README.md)。
 

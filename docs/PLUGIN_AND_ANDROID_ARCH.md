@@ -47,7 +47,7 @@
 ## 3. Android 双形态架构、小企鹅 (`fcitx5`) 与官方原版 `Xime v3.8.1` 纯插件接入
 
 ### 3.1 五大入口（统一复用进程内单例 `VoiceKeyRuntime` + `libvkcore.so`）
-1. **`LocalBridgeService` + `pkg/vkbridge`（官方原版 Xime v3.8.1 零 Fork 主力通道）**：纯 Go `net.Listen("tcp", "127.0.0.1:18766")` 被动 `epoll_wait` 回环服务，强制 256-bit 随机 `X-VoiceKey-Token` 常量时间鉴权、直收裸 `16kHz/16bit/mono PCM` 二进制帧（禁用 permessage-deflate 零二次 gzip）、**0 `WAKE_LOCK` / 0 闲时定时器 / 0 闲时云端长连接**，会话归零 20s 后触发单次 `runtime.GC() + debug.FreeOSMemory()` 归还堆内存；配套 `plugins/xime/voicekey-asr`（`speech`）与 `plugins/xime/voicekey-panel`（`tool`）两枚 `.xipk` 纯插件直接热装至官方原版 Xime。
+1. **`LocalBridgeService` + `pkg/vkbridge`（官方原版 Xime v3.8.1 零 Fork 主力通道）**：纯 Go `net.Listen("tcp", "127.0.0.1:18766")` 被动 `epoll_wait` 回环服务，强制 256-bit 随机 `X-VoiceKey-Token` 常量时间鉴权、直收裸 `16kHz/16bit/mono PCM` 二进制帧（禁用 permessage-deflate 零二次 gzip）、**0 `WAKE_LOCK` / 0 闲时定时器 / 0 闲时云端长连接**，会话归零 20s 后触发单次 `providers.CloseIdleConnections() + runtime.GC() + debug.FreeOSMemory()` 归还堆内存；配套 `.xipk` 插件、CI 发版与 ColorOS 16 / MagicOS 10 防冻结脚本独立维护于 [`fumayulaa/xime-voicekey`](https://github.com/fumayulaa/xime-voicekey)。
 2. **`ExternalSpeechPluginService`**（小企鹅内嵌通道）：实现 `com.brycewg.asrkb.aidl.IExternalSpeechService` 线级兼容协议（`startPcmSession` / `writePcm` / `finishPcm` + 实时 RMS `onAmplitude` 回调）。供 `fcitx5` 长按空格原生直连；未传 `vendorId` 时自动跟随 VoiceKey 当前激活的 Profile。
 3. **`FxliangVoiceInputProviderService`**：实现 `org.fcitx.fcitx5.android.common.ipc.IVoiceInputProvider`（`org.fcitx.fcitx5.android.plugin.VOICE_INPUT`），面向支持 `fxliang` IPC 插件规范的输入法。
 4. **`VoiceKeyRecognitionService`**：标准 `android.speech.RecognitionService`，兼容系统级语音识别调用。
