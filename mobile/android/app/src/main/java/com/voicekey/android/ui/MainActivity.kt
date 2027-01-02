@@ -114,7 +114,7 @@ class MainActivity : Activity() {
         })
 
         val badgeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (b in listOf("ARM64 NEON Opus", "0 无障碍", "16KB 页对齐", "小企鹅已联动")) {
+        for (b in listOf("ARM64 NEON Opus", "0 无障碍", "16KB 页对齐", "长按空格内嵌")) {
             badgeRow.addView(TextView(this).apply {
                 text = b
                 isSingleLine = true
@@ -132,7 +132,7 @@ class MainActivity : Activity() {
         })
 
         statusBanner = TextView(this).apply {
-            text = "✓ 核心引擎就绪 · 点小企鹅工具栏麦克风即可秒切语音面板"
+            text = "✓ 核心引擎就绪 · 长按小企鹅空格直接语音（不占工具栏位）"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(teal)
             setPadding(0, dp(10), 0, 0)

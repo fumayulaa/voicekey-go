@@ -1,0 +1,39 @@
+From: VoiceKey Android Integration <voicekey@local>
+Subject: [PATCH] Prioritize VoiceKey ExternalSpeechPluginService on Spacebar long-press
+
+Allows fcitx5-android-bibi-keyboard's native Spacebar long-press inline voice
+input (with built-in WaveformView overlay & zero toolbar mic slot) to bind
+com.voicekey.android/.plugin.ExternalSpeechPluginService first, while keeping
+BiBi (com.brycewg.asrkb.pro / com.brycewg.asrkb) as automatic fallback.
+
+---
+ app/src/main/AndroidManifest.xml                                    | 1 +
+ app/src/main/java/org/fcitx/fcitx5/android/link/AsrkbSpeechClient.kt | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 1111111..2222222 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -26,6 +26,7 @@
+             <action android:name="android.view.InputMethod" />
+         </intent>
+         <!-- 显式声明目标包可见性 -->
++        <package android:name="com.voicekey.android" />
+         <package android:name="com.brycewg.asrkb" />
+         <package android:name="com.brycewg.asrkb.pro" />
+     </queries>
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/link/AsrkbSpeechClient.kt b/app/src/main/java/org/fcitx/fcitx5/android/link/AsrkbSpeechClient.kt
+index 3333333..4444444 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/link/AsrkbSpeechClient.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/link/AsrkbSpeechClient.kt
+@@ -199,6 +199,7 @@ object AsrkbSpeechClient {
+         connection = conn
+         // 优先绑定 VoiceKey 多配置引擎，未安装时自动回退至言犀 Pro/开源版
+         val candidates = listOf(
++            ComponentName("com.voicekey.android", "com.voicekey.android.plugin.ExternalSpeechPluginService"),
+             ComponentName("com.brycewg.asrkb.pro", "com.brycewg.asrkb.api.ExternalSpeechService"),
+             ComponentName("com.brycewg.asrkb", "com.brycewg.asrkb.api.ExternalSpeechService")
+         )
+--
+2.43.0

@@ -37,6 +37,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.brycewg.asrkb.api.EXTERNAL_SPEECH_SERVICE" />
+                <action android:name="com.brycewg.asrkb.EXTERNAL_SPEECH" />
                 <action android:name="com.voicekey.android.api.EXTERNAL_SPEECH_SERVICE" />
             </intent-filter>
         </service>
