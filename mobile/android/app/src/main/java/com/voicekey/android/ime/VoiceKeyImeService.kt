@@ -1,28 +1,71 @@
 package com.voicekey.android.ime
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
+import android.widget.FrameLayout
 import com.voicekey.android.core.VoiceKeyRuntime
 
 /**
  * Mode 2: Thin zero-accessibility Voice-Only InputMethodService hosting the shared
- * ergonomic VoiceKeyPanelView.
+ * ergonomic VoiceKeyPanelView with Android 16 navigation-bar inset protection.
  */
 class VoiceKeyImeService : InputMethodService(), VoicePanelHost {
     private var panel: VoiceKeyPanelView? = null
+
+    private val testWavReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val wav = intent?.getStringExtra("wav")?.trim().orEmpty()
+            if (wav.isNotEmpty()) {
+                panel?.injectWavFileForTest(wav)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         VoiceKeyRuntime.ensureInitialized(this)
         VoiceKeyRuntime.prewarm(this)
+        val filter = IntentFilter("com.voicekey.android.ACTION_IME_TEST_WAV")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(testWavReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(testWavReceiver, filter)
+        }
     }
 
     override fun onCreateInputView(): View {
         val v = VoiceKeyPanelView(this, this)
         panel = v
-        return v
+        val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val navBg = if (dark) android.graphics.Color.parseColor("#11151C") else android.graphics.Color.parseColor("#F1F5F9")
+        window?.window?.let { win ->
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = navBg
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val flag = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                win.insetsController?.setSystemBarsAppearance(if (dark) 0 else flag, flag)
+            }
+        }
+        val wrapper = FrameLayout(this).apply {
+            setBackgroundColor(navBg)
+            addView(v)
+            // Prevent ColorOS / Android 16 bottom gesture bar from overlapping Row 5 toggles.
+            setOnApplyWindowInsetsListener { view, insets ->
+                val nav = insets.getInsets(WindowInsets.Type.navigationBars())
+                view.setPadding(nav.left, 0, nav.right, nav.bottom)
+                insets
+            }
+        }
+        return wrapper
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -68,6 +111,7 @@ class VoiceKeyImeService : InputMethodService(), VoicePanelHost {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(testWavReceiver) }
         panel?.cancelDictation()
         super.onDestroy()
     }

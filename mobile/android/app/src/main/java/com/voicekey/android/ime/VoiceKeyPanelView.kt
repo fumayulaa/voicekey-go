@@ -467,6 +467,115 @@ class VoiceKeyPanelView(
         }
     }
 
+    fun injectWavFileForTest(wavPath: String) {
+        if (activeSessionHandle > 0L) return
+        val file = java.io.File(wavPath)
+        if (!file.exists()) {
+            statusView.text = "测试 WAV 不存在: $wavPath"
+            return
+        }
+        isRecording = true
+        micButton.text = "正在听 · 实机音频流测试"
+        micButton.background = pill(accentRed, 22)
+        levelBar.visibility = View.VISIBLE
+        levelBar.progress = 45
+        statusView.text = "正在流式识别..."
+
+        val sh = VoiceKeyRuntime.startSession(
+            context = context,
+            profileId = "",
+            sessionId = "ime-wav-${System.currentTimeMillis()}",
+            listener = object : SessionListener {
+                override fun onPartial(providerId: String, text: String) {
+                    mainHandler.post {
+                        statusView.text = "[$providerId] $text"
+                        host.onComposingText(text)
+                    }
+                }
+
+                override fun onCandidates(snapshot: CandidateSnapshot) {
+                    if (snapshot.final) {
+                        mainHandler.post { showCandidates(snapshot.candidates) }
+                    }
+                }
+
+                override fun onFinal(providerId: String, text: String, latencyMs: Long) {
+                    mainHandler.post {
+                        activeSessionHandle = 0L
+                        isRecording = false
+                        levelBar.visibility = View.GONE
+                        updateIdleMicLabel()
+                        if (text.isNotEmpty()) {
+                            host.onCommitText(text)
+                            lastCommittedLength = text.length
+                            statusView.text = "✓ [$providerId ${latencyMs}ms] $text"
+                            vibrateTick(14L)
+                            if (autoReturnAfterCommit) {
+                                mainHandler.postDelayed({ host.onSwitchBackKeyboard() }, 180L)
+                            }
+                        } else {
+                            host.onFinishComposing()
+                            statusView.text = "未检测到语音"
+                        }
+                    }
+                }
+
+                override fun onError(providerId: String, message: String) {
+                    mainHandler.post {
+                        activeSessionHandle = 0L
+                        isRecording = false
+                        levelBar.visibility = View.GONE
+                        updateIdleMicLabel()
+                        host.onFinishComposing()
+                        statusView.text = "失败 ($providerId): $message"
+                    }
+                }
+            }
+        )
+        if (sh <= 0L) {
+            isRecording = false
+            levelBar.visibility = View.GONE
+            updateIdleMicLabel()
+            return
+        }
+        activeSessionHandle = sh
+
+        Thread({
+            try {
+                val raw = file.readBytes()
+                var pos = 12
+                var pcm: ByteArray? = null
+                while (pos + 8 <= raw.size) {
+                    val id = String(raw, pos, 4)
+                    val len = (raw[pos + 4].toInt() and 0xFF) or
+                        ((raw[pos + 5].toInt() and 0xFF) shl 8) or
+                        ((raw[pos + 6].toInt() and 0xFF) shl 16) or
+                        ((raw[pos + 7].toInt() and 0xFF) shl 24)
+                    pos += 8
+                    if (id == "data") {
+                        pcm = raw.copyOfRange(pos, minOf(pos + len, raw.size))
+                        break
+                    }
+                    pos += len + (len % 2)
+                }
+                val audio = pcm ?: ByteArray(0)
+                var off = 0
+                while (off < audio.size && isRecording) {
+                    val n = minOf(1280, audio.size - off)
+                    VoiceKeyRuntime.pushPcm16(sh, audio, off, n)
+                    off += n
+                    Thread.sleep(15L)
+                }
+                VoiceKeyRuntime.finishSession(sh)
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    statusView.text = "测试流异常: ${t.message}"
+                    cancelDictation()
+                }
+            }
+        }, "vk-ime-wav-test").start()
+    }
+
     fun cancelDictation() {
         isRecording = false
         recorder.stop()

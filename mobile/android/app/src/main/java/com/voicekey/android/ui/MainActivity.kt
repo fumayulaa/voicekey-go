@@ -43,7 +43,7 @@ class MainActivity : Activity() {
     private lateinit var panelToggleBtn: Button
     private var livePanel: VoiceKeyPanelView? = null
     private var jsonExpanded = false
-    private var panelExpanded = true
+    private var panelExpanded = false
 
     private val dark: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -164,7 +164,7 @@ class MainActivity : Activity() {
 
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         panelToggleBtn = Button(this).apply {
-            text = "收起语音面板预览 ▾"
+            text = "展开语音面板预览 ▸"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -262,6 +262,7 @@ class MainActivity : Activity() {
         // 5. Docked live VoiceKeyPanelView (100% identical widget to VoiceKeyImeService)
         panelDock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
             setBackgroundColor(border)
             setPadding(0, dp(1), 0, 0)
         }
@@ -315,6 +316,15 @@ class MainActivity : Activity() {
 
         refreshProfileCards()
         setContentView(outer)
+
+        // Match status & navigation bar icon contrast cleanly in light/dark mode (Android 16)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            window.insetsController?.let { ctrl ->
+                val lightFlags = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                ctrl.setSystemBarsAppearance(if (dark) 0 else lightFlags, lightFlags)
+            }
+        }
     }
 
     private fun togglePanelPreview() {
