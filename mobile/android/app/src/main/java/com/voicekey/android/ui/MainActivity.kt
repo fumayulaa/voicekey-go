@@ -4,189 +4,427 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
-import android.view.MotionEvent
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.voicekey.android.audio.PcmAudioRecorder
-import com.voicekey.android.core.CandidateSnapshot
-import com.voicekey.android.core.SessionListener
+import com.voicekey.android.core.CandidateItem
+import com.voicekey.android.core.ProfileSummary
 import com.voicekey.android.core.VoiceKeyRuntime
+import com.voicekey.android.ime.VoiceKeyPanelView
+import com.voicekey.android.ime.VoicePanelHost
 
 /**
- * Multi-Profile configuration, JSON validator, and on-device live microphone test UI.
+ * Edge-to-edge-safe, card-based Multi-Profile VoiceKey Center with:
+ *  - Clean status hero & privacy badges (0 Accessibility / ARM64 NEON / 16KB)
+ *  - Structured Profile cards displaying plugin-in-plugin pipeline topology
+ *  - Interactive docked VoiceKeyPanelView (100% shared with VoiceKeyImeService)
+ *  - Collapsible Advanced JSON Editor drawer (collapsed by default)
  */
 class MainActivity : Activity() {
-    private lateinit var statusText: TextView
-    private lateinit var profileListBox: LinearLayout
+    private lateinit var statusBanner: TextView
+    private lateinit var scratchInput: EditText
+    private lateinit var profileCardsBox: LinearLayout
+    private lateinit var jsonDrawer: LinearLayout
+    private lateinit var jsonToggleBtn: Button
     private lateinit var jsonEditor: EditText
-    private lateinit var recorder: PcmAudioRecorder
+    private lateinit var panelDock: LinearLayout
+    private lateinit var panelToggleBtn: Button
+    private var livePanel: VoiceKeyPanelView? = null
+    private var jsonExpanded = false
+    private var panelExpanded = true
 
-    @Volatile
-    private var testSessionHandle: Long = 0L
+    private val dark: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        v.toFloat(),
+        resources.displayMetrics
+    ).toInt()
+
+    private fun cardBg(bg: Int, radiusDp: Int = 16, strokeColor: Int = Color.TRANSPARENT, strokeDp: Int = 1): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(bg)
+            if (strokeColor != Color.TRANSPARENT) {
+                setStroke(dp(strokeDp), strokeColor)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        recorder = PcmAudioRecorder(this)
+        requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        actionBar?.hide()
         VoiceKeyRuntime.ensureInitialized(this)
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
         }
 
-        val root = LinearLayout(this).apply {
+        val bgPage = if (dark) Color.parseColor("#0B0F17") else Color.parseColor("#F8FAFC")
+        val bgCard = if (dark) Color.parseColor("#141B26") else Color.parseColor("#FFFFFF")
+        val bgInput = if (dark) Color.parseColor("#1C2433") else Color.parseColor("#F1F5F9")
+        val border = if (dark) Color.parseColor("#243044") else Color.parseColor("#E2E8F0")
+        val fgTitle = if (dark) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
+        val fgSub = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val teal = Color.parseColor("#0F766E")
+        val blue = Color.parseColor("#2563EB")
+
+        val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
+            setBackgroundColor(bgPage)
         }
 
-        root.addView(TextView(this).apply {
-            text = "VoiceKey Android · 插件套插件多配置中心"
-            textSize = 18f
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        // 1. Hero Header Card (edge-to-edge safe)
+        val heroCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(bgCard, 18, border)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        heroCard.addView(TextView(this).apply {
+            text = "VoiceKey"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fgTitle)
+        })
+        heroCard.addView(TextView(this).apply {
+            text = "插件套插件 · 多配置隐私语音引擎"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(fgSub)
+            setPadding(0, dp(2), 0, dp(10))
         })
 
-        statusText = TextView(this).apply {
-            text = "零无障碍 · 零悬浮球 · 16KB 页对齐 Go Core 就绪"
-            textSize = 13f
-            setPadding(0, 12, 0, 16)
+        val badgeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (b in listOf("ARM64 NEON Opus", "0 无障碍", "16KB 页对齐", "小企鹅已联动")) {
+            badgeRow.addView(TextView(this).apply {
+                text = b
+                isSingleLine = true
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextColor(if (b == "0 无障碍") teal else fgSub)
+                background = cardBg(bgInput, 10, border)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            })
         }
-        root.addView(statusText)
+        heroCard.addView(android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(badgeRow)
+        })
 
-        // Real scratchpad EditText for immediate IME/voice ergonomics verification
-        root.addView(EditText(this).apply {
-            hint = "点此测试语音输入与小企鹅一键互切..."
+        statusBanner = TextView(this).apply {
+            text = "✓ 核心引擎就绪 · 点小企鹅工具栏麦克风即可秒切语音面板"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(teal)
+            setPadding(0, dp(10), 0, 0)
+        }
+        heroCard.addView(statusBanner)
+        content.addView(heroCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        // 2. Quick Sandbox Card (Test input + IME settings + Toggle live panel preview)
+        val sandboxCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg(bgCard, 16, border)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        scratchInput = EditText(this).apply {
+            hint = "语音试验区：下方直接试按语音面板或点此调起小企鹅..."
+            setHintTextColor(fgSub)
+            setTextColor(fgTitle)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            background = cardBg(bgInput, 12, border)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             minLines = 2
-            textSize = 14f
-        })
-
-        // Open Android IME settings
-        root.addView(Button(this).apply {
-            text = "打开系统输入法设置（启用 VoiceKey 语音面板）"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
-        })
-
-        // Hold-to-test live microphone against active multi-profile pipeline
-        root.addView(Button(this).apply {
-            text = "按住实机录音测试当前 Profile"
-            setOnTouchListener { _, ev ->
-                when (ev.action) {
-                    MotionEvent.ACTION_DOWN -> { startLiveTest(); true }
-                    MotionEvent.ACTION_UP -> { stopLiveTest(); true }
-                    MotionEvent.ACTION_CANCEL -> { cancelLiveTest(); true }
-                    else -> false
-                }
-            }
-        })
-
-        root.addView(TextView(this).apply {
-            text = "语音配置方案 (Profiles)："
-            textSize = 15f
-            setPadding(0, 20, 0, 8)
-        })
-        profileListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(profileListBox)
-
-        root.addView(TextView(this).apply {
-            text = "多配置插件树 JSON（支持 provider / parallel / failover / pipeline / profile_ref）："
-            textSize = 14f
-            setPadding(0, 20, 0, 8)
-        })
-        jsonEditor = EditText(this).apply {
-            textSize = 11f
-            minLines = 10
-            setText(VoiceKeyRuntime.getBundleJson(this@MainActivity))
+            gravity = Gravity.TOP or Gravity.START
         }
-        root.addView(jsonEditor)
+        sandboxCard.addView(scratchInput, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        })
 
-        root.addView(Button(this).apply {
-            text = "校验并热更新多配置 JSON"
+        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        panelToggleBtn = Button(this).apply {
+            text = "收起语音面板预览 ▾"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = cardBg(blue, 12)
+            isAllCaps = false
+            setOnClickListener { togglePanelPreview() }
+        }
+        val imeSettingsBtn = Button(this).apply {
+            text = "系统输入法设置"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(fgTitle)
+            background = cardBg(bgInput, 12, border)
+            isAllCaps = false
+            setOnClickListener { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+        }
+        actionRow.addView(panelToggleBtn, LinearLayout.LayoutParams(0, dp(40), 1.2f).apply { marginEnd = dp(8) })
+        actionRow.addView(imeSettingsBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
+        sandboxCard.addView(actionRow)
+        content.addView(sandboxCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(14)
+        })
+
+        // 3. Multi-Profile Structured Cards
+        content.addView(TextView(this).apply {
+            text = "语音配置方案（Profiles · 点击立即热切换）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fgTitle)
+            setPadding(dp(2), 0, 0, dp(8))
+        })
+        profileCardsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(profileCardsBox)
+
+        // 4. Collapsible Advanced Plugin-Tree JSON Drawer (collapsed by default!)
+        jsonToggleBtn = Button(this).apply {
+            text = "展开高级多配置插件树 JSON 编辑器 ▸"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(fgSub)
+            background = cardBg(bgCard, 14, border)
+            isAllCaps = false
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(14), 0)
+            setOnClickListener { toggleJsonDrawer() }
+        }
+        content.addView(jsonToggleBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)).apply {
+            topMargin = dp(6)
+        })
+
+        jsonDrawer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = cardBg(bgCard, 14, border)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val jsonActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val applyBtn = Button(this).apply {
+            text = "校验并热更新 JSON"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = cardBg(teal, 10)
+            isAllCaps = false
             setOnClickListener {
                 val err = VoiceKeyRuntime.applyBundleJson(this@MainActivity, jsonEditor.text.toString())
                 if (err == null) {
-                    statusText.text = "✓ 配置校验通过并已热更新"
-                    refreshProfileButtons()
+                    statusBanner.text = "✓ 配置校验通过并已热更新"
+                    refreshProfileCards()
+                    livePanel?.refreshProfiles()
                 } else {
-                    statusText.text = "✗ 配置校验失败：$err"
+                    statusBanner.text = "✗ 配置校验失败：$err"
                 }
             }
+        }
+        jsonActions.addView(applyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)))
+        jsonDrawer.addView(jsonActions, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+        jsonEditor = EditText(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setTextColor(fgTitle)
+            background = cardBg(bgInput, 10, border)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            minLines = 10
+            setText(VoiceKeyRuntime.getBundleJson(this@MainActivity))
+        }
+        jsonDrawer.addView(jsonEditor)
+        content.addView(jsonDrawer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
         })
 
-        refreshProfileButtons()
-        setContentView(ScrollView(this).apply { addView(root) })
-    }
+        val scroll = ScrollView(this).apply { addView(content) }
+        outer.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-    private fun refreshProfileButtons() {
-        profileListBox.removeAllViews()
-        for (p in VoiceKeyRuntime.listProfiles(this)) {
-            profileListBox.addView(Button(this).apply {
-                text = (if (p.active) "✓ [当前] " else "○ ") + "${p.name} (${p.id})"
-                setOnClickListener {
-                    VoiceKeyRuntime.setActiveProfile(this@MainActivity, p.id)
-                    statusText.text = "已切换 Profile: ${p.name}"
-                    jsonEditor.setText(VoiceKeyRuntime.getBundleJson(this@MainActivity))
-                    refreshProfileButtons()
-                }
-            })
+        // 5. Docked live VoiceKeyPanelView (100% identical widget to VoiceKeyImeService)
+        panelDock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(border)
+            setPadding(0, dp(1), 0, 0)
         }
-    }
-
-    private fun startLiveTest() {
-        if (testSessionHandle > 0L) return
-        statusText.text = "正在启动多通道识别..."
-        val sh = VoiceKeyRuntime.startSession(
-            context = this,
-            profileId = "",
-            sessionId = "self-test-${System.currentTimeMillis()}",
-            listener = object : SessionListener {
-                override fun onPartial(providerId: String, text: String) {
-                    runOnUiThread { statusText.text = "实时 [$providerId]: $text" }
-                }
-                override fun onCandidates(snapshot: CandidateSnapshot) {
-                    if (snapshot.final) {
-                        val summary = snapshot.candidates.joinToString("\n") {
-                            val mark = if (it.selected) "*" else " "
-                            "$mark [${it.providerId} ${it.latencyMs}ms] ${it.text.ifBlank { it.err }}"
-                        }
-                        runOnUiThread { statusText.text = "多路候选结果：\n$summary" }
-                    }
-                }
-                override fun onFinal(providerId: String, text: String, latencyMs: Long) {
-                    testSessionHandle = 0L
-                    runOnUiThread { statusText.text = "定稿 [$providerId ${latencyMs}ms]: $text" }
-                }
-                override fun onError(providerId: String, message: String) {
-                    testSessionHandle = 0L
-                    runOnUiThread { statusText.text = "失败 [$providerId]: $message" }
+        val panel = VoiceKeyPanelView(this, object : VoicePanelHost {
+            override fun onComposingText(text: String) {
+                statusBanner.text = if (text.isBlank()) "已取消" else "实时流式：$text"
+            }
+            override fun onCommitText(text: String) {
+                val cur = scratchInput.text?.toString().orEmpty()
+                scratchInput.setText(cur + text)
+                scratchInput.setSelection(scratchInput.text.length)
+            }
+            override fun onFinishComposing() {}
+            override fun onDeleteBackward(count: Int) {
+                val cur = scratchInput.text?.toString().orEmpty()
+                if (cur.isNotEmpty() && count > 0) {
+                    val keep = (cur.length - count).coerceAtLeast(0)
+                    scratchInput.setText(cur.substring(0, keep))
+                    scratchInput.setSelection(keep)
                 }
             }
+            override fun onSendAction() {
+                statusBanner.text = "✓ 已触发发送：${scratchInput.text}"
+            }
+            override fun onSwitchBackKeyboard() {
+                togglePanelPreview()
+            }
+            override fun onProfileChanged(profileId: String, profileName: String) {
+                statusBanner.text = "✓ 已切换配置：$profileName"
+                jsonEditor.setText(VoiceKeyRuntime.getBundleJson(this@MainActivity))
+                refreshProfileCards()
+            }
+        })
+        // Populate realistic candidate pills in preview so user can inspect & tap-test dual-channel swap
+        panel.showCandidates(
+            listOf(
+                CandidateItem("doubao", "豆包", "你好。", 1569, "", true),
+                CandidateItem("qwen", "千问", "你好", 1546, "", false)
+            )
         )
-        if (sh <= 0L) {
-            statusText.text = "会话启动失败"
-            return
+        livePanel = panel
+        panelDock.addView(panel)
+        outer.addView(panelDock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // Respect Android 16 edge-to-edge system bars cleanly
+        outer.setOnApplyWindowInsetsListener { v, insets ->
+            val sys = insets.getInsets(WindowInsets.Type.systemBars())
+            v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            insets
         }
-        testSessionHandle = sh
-        recorder.start(
-            onReady = { runOnUiThread { statusText.text = "请说话..." } },
-            onPcm = { bytes, len, _ -> VoiceKeyRuntime.pushPcm16(sh, bytes, 0, len) },
-            onError = { err -> runOnUiThread { statusText.text = err; cancelLiveTest() } }
-        )
+
+        refreshProfileCards()
+        setContentView(outer)
     }
 
-    private fun stopLiveTest() {
-        recorder.stop()
-        val sh = testSessionHandle
-        if (sh > 0L) {
-            Thread { VoiceKeyRuntime.finishSession(sh) }.start()
+    private fun togglePanelPreview() {
+        panelExpanded = !panelExpanded
+        panelDock.visibility = if (panelExpanded) View.VISIBLE else View.GONE
+        panelToggleBtn.text = if (panelExpanded) "收起语音面板预览 ▾" else "展开语音面板预览 ▸"
+    }
+
+    private fun toggleJsonDrawer() {
+        jsonExpanded = !jsonExpanded
+        jsonDrawer.visibility = if (jsonExpanded) View.VISIBLE else View.GONE
+        jsonToggleBtn.text = if (jsonExpanded) "收起高级多配置插件树 JSON ▾" else "展开高级多配置插件树 JSON 编辑器 ▸"
+    }
+
+    private fun pipelineBadgesFor(p: ProfileSummary): List<String> = when (p.id) {
+        "privacy_dual" -> listOf("McAdams 标准", "豆包+千问双路", "微信灾备", "热词纠偏")
+        "fast_qwen" -> listOf("McAdams 标准", "千问单路极速", "豆包灾备", "594ms 首字")
+        "high_privacy_strong" -> listOf("McAdams 强档", "豆包+千问双路", "高隐私")
+        "polish_dual" -> listOf("profile_ref 嵌套", "双路主力", "中英空格/润色")
+        else -> p.tags.ifEmpty { listOf("自定义插件树") }
+    }
+
+    private fun refreshProfileCards() {
+        val bgCard = if (dark) Color.parseColor("#141B26") else Color.parseColor("#FFFFFF")
+        val bgActive = if (dark) Color.parseColor("#102528") else Color.parseColor("#F0FDFA")
+        val bgChip = if (dark) Color.parseColor("#1E293B") else Color.parseColor("#F1F5F9")
+        val border = if (dark) Color.parseColor("#243044") else Color.parseColor("#E2E8F0")
+        val teal = Color.parseColor("#0F766E")
+        val fgTitle = if (dark) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
+        val fgSub = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+
+        profileCardsBox.removeAllViews()
+        for (p in VoiceKeyRuntime.listProfiles(this)) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBg(
+                    bg = if (p.active) bgActive else bgCard,
+                    radiusDp = 16,
+                    strokeColor = if (p.active) teal else border,
+                    strokeDp = if (p.active) 2 else 1
+                )
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setOnClickListener {
+                    VoiceKeyRuntime.setActiveProfile(this@MainActivity, p.id)
+                    VoiceKeyRuntime.prewarm(this@MainActivity, p.id)
+                    statusBanner.text = "✓ 已启用配置：${p.name}"
+                    jsonEditor.setText(VoiceKeyRuntime.getBundleJson(this@MainActivity))
+                    refreshProfileCards()
+                    livePanel?.refreshProfiles()
+                }
+            }
+
+            val topLine = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topLine.addView(TextView(this).apply {
+                text = p.name
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(fgTitle)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (p.active) {
+                topLine.addView(TextView(this).apply {
+                    text = "● 当前启用"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    background = cardBg(teal, 10)
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                })
+            }
+            card.addView(topLine)
+
+            if (p.description.isNotBlank()) {
+                card.addView(TextView(this).apply {
+                    text = p.description
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(fgSub)
+                    setPadding(0, dp(4), 0, dp(8))
+                })
+            }
+
+            val tagsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (tag in pipelineBadgesFor(p)) {
+                tagsRow.addView(TextView(this).apply {
+                    text = tag
+                    isSingleLine = true
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setTextColor(if (p.active) teal else fgSub)
+                    background = cardBg(bgChip, 8)
+                    setPadding(dp(7), dp(3), dp(7), dp(3))
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(5)
+                })
+            }
+            card.addView(android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(tagsRow)
+            })
+
+            profileCardsBox.addView(card, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
         }
     }
 
-    private fun cancelLiveTest() {
-        recorder.stop()
-        val sh = testSessionHandle
-        testSessionHandle = 0L
-        if (sh > 0L) VoiceKeyRuntime.cancelSession(sh)
+    override fun onDestroy() {
+        livePanel?.cancelDictation()
+        super.onDestroy()
     }
 }
