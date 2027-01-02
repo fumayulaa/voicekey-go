@@ -1,0 +1,8 @@
+# Compiled native libs & Gradle build artifacts
+*.so
+*.h
+build/
+.gradle/
+local.properties
+app/build/
+app/src/main/jniLibs/

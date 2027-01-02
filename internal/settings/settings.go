@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/fumayulaa/voicekey-go/internal/audio"
+	"github.com/fumayulaa/voicekey-go/internal/dsp"
 	"github.com/fumayulaa/voicekey-go/internal/jev"
 )
 
@@ -117,9 +117,9 @@ const (
 
 // VoicePrivacyMode values control cloud-bound voiceprint anonymization.
 const (
-	VoicePrivacyOff      = audio.VoicePrivacyOff
-	VoicePrivacyStandard = audio.VoicePrivacyStandard
-	VoicePrivacyStrong   = audio.VoicePrivacyStrong
+	VoicePrivacyOff      = dsp.VoicePrivacyOff
+	VoicePrivacyStandard = dsp.VoicePrivacyStandard
+	VoicePrivacyStrong   = dsp.VoicePrivacyStrong
 )
 
 // Settings is 100% camelCase JSON compatible with app/src-tauri/src/settings.rs
@@ -249,7 +249,7 @@ func (s *Settings) Sanitize() {
 	default:
 		s.FocusChangeAction = FocusChangeConfirm
 	}
-	s.VoicePrivacyMode = audio.NormalizeVoicePrivacyMode(s.VoicePrivacyMode)
+	s.VoicePrivacyMode = dsp.NormalizeVoicePrivacyMode(s.VoicePrivacyMode)
 }
 
 // RetainedSystemVolumeFraction maps reduction percent to retained fraction (1 - percent/100).

@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Zero AccessibilityService, zero SYSTEM_ALERT_WINDOW floating bubble -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Mode 1A: Standard fcitx5 Voice Input Provider Plugin (zero-accessibility AIDL) -->
+        <service
+            android:name=".plugin.FxliangVoiceInputProviderService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.fcitx.fcitx5.android.plugin.VOICE_INPUT" />
+                <action android:name="com.voicekey.android.plugin.VOICE_INPUT" />
+            </intent-filter>
+        </service>
+
+        <!-- Mode 1B: Standard IExternalSpeechService AIDL Plugin (startPcmSession/writePcm/finishPcm) -->
+        <service
+            android:name=".plugin.ExternalSpeechPluginService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.brycewg.asrkb.api.EXTERNAL_SPEECH_SERVICE" />
+                <action android:name="com.voicekey.android.api.EXTERNAL_SPEECH_SERVICE" />
+            </intent-filter>
+        </service>
+
+        <!-- Mode 2: Minimal Multi-Profile Voice-Only IME (zero custom pinyin keyboard) -->
+        <service
+            android:name=".ime.VoiceKeyImeService"
+            android:exported="true"
+            android:label="@string/ime_name"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
+
+    </application>
+</manifest>

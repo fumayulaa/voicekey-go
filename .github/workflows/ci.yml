@@ -20,7 +20,17 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go vet ./...
-          go test -v ./internal/...
+          go test -v ./internal/... ./pkg/... ./mobile/vkcore/...
+
+      - name: Verify Zero-Desktop-Dependency Android ARM64 Core Build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          go build ./internal/dsp/... ./internal/settings/... ./internal/providers/... \
+            ./internal/opus/... ./internal/pb/... ./internal/jev/... ./internal/vktypes/... \
+            ./internal/wasmhost/... ./internal/pluginrt/... ./pkg/... ./mobile/vkcore/...
 
       - name: Build WASM Example Plugin (wasip1)
         run: |
