@@ -232,6 +232,8 @@ type parallelSlot struct {
 	provider   Provider
 	id         string
 	name       string
+	audioSpec  AudioSpec
+	mu         sync.Mutex
 	enc        *frameEncoder
 	sess       Session
 	frameCh    chan []int16
@@ -253,9 +255,11 @@ func (sl *parallelSlot) closeQueue() {
 }
 
 func (p *ParallelProvider) StartSession(ctx context.Context, sessionID string, onEvent func(TranscriptEvent)) (Session, error) {
+	sessCtx, sessCancel := context.WithCancel(ctx)
 	ps := &parallelSession{
 		cfg:       p.cfg,
-		ctx:       ctx,
+		ctx:       sessCtx,
+		cancel:    sessCancel,
 		sessionID: sessionID,
 		onEvent:   onEvent,
 		observer:  candidateObserverFromContext(ctx),
@@ -264,88 +268,96 @@ func (p *ParallelProvider) StartSession(ctx context.Context, sessionID string, o
 		firstCh:   make(chan struct{}),
 	}
 
-	var wg sync.WaitGroup
-	var startMu sync.Mutex
-	var startedCount int
-	var lastErr error
-
+	// Non-blocking async dial + immediate per-slot pre-buffer queues so callers
+	// (e.g. Android AIDL Binder / Spacebar long-press) start capturing PCM within
+	// <2ms with zero dropped leading speech while cloud WS handshakes run in parallel.
 	for i, child := range p.cfg.Children {
 		m := child.Manifest()
 		slot := &parallelSlot{
-			idx:      i,
-			provider: child,
-			id:       m.ID,
-			name:     m.Name,
-			started:  time.Now(),
+			idx:        i,
+			provider:   child,
+			id:         m.ID,
+			name:       m.Name,
+			audioSpec:  m.Audio,
+			frameCh:    make(chan []int16, 512),
+			workerDone: make(chan struct{}),
+			started:    time.Now(),
 		}
 		ps.slots[i] = slot
 
-		wg.Add(1)
-		go func(idx int, ch Provider, sl *parallelSlot, audioSpec AudioSpec) {
-			defer wg.Done()
-			enc, err := newFrameEncoder(ctx, audioSpec)
+		go func(workerSlot *parallelSlot) {
+			defer close(workerSlot.workerDone)
+
+			enc, err := newFrameEncoder(sessCtx, workerSlot.audioSpec)
 			if err != nil {
-				startMu.Lock()
-				sl.done = true
-				sl.errMsg = err.Error()
-				lastErr = err
-				startMu.Unlock()
+				ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
+					ProviderID: workerSlot.id,
+					SessionID:  ps.sessionID,
+					Type:       EventError,
+					Message:    err.Error(),
+				})
 				return
 			}
-			sess, err := ch.StartSession(ctx, fmt.Sprintf("%s#%d", sessionID, idx), func(ev TranscriptEvent) {
-				ps.handleChildEvent(idx, ev)
+
+			sess, err := workerSlot.provider.StartSession(sessCtx, fmt.Sprintf("%s#%d", sessionID, workerSlot.idx), func(ev TranscriptEvent) {
+				ps.handleChildEvent(workerSlot.idx, ev)
 			})
 			if err != nil {
-				_ = enc.Close(ctx)
-				startMu.Lock()
-				sl.done = true
-				sl.errMsg = err.Error()
-				lastErr = err
-				startMu.Unlock()
+				_ = enc.Close(context.Background())
+				ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
+					ProviderID: workerSlot.id,
+					SessionID:  ps.sessionID,
+					Type:       EventError,
+					Message:    err.Error(),
+				})
 				return
 			}
-			startMu.Lock()
-			sl.enc = enc
-			sl.sess = sess
-			sl.frameCh = make(chan []int16, 256)
-			sl.workerDone = make(chan struct{})
-			startedCount++
-			startMu.Unlock()
 
-			// Independent per-slot async worker so a slow channel never stalls fast channels.
-			go func(workerSlot *parallelSlot) {
-				defer close(workerSlot.workerDone)
-				for chunk := range workerSlot.frameCh {
-					frames, ferr := workerSlot.enc.Feed(ctx, chunk)
-					if ferr != nil {
+			// If session was cancelled while dialing, tear down immediately without leaking sockets.
+			ps.mu.Lock()
+			wasCancelled := ps.cancelled || ps.settled
+			ps.mu.Unlock()
+			if wasCancelled {
+				_ = enc.Close(context.Background())
+				_ = sess.Cancel()
+				return
+			}
+
+			workerSlot.mu.Lock()
+			workerSlot.enc = enc
+			workerSlot.sess = sess
+			workerSlot.mu.Unlock()
+
+			// Drain all pre-buffered frames accumulated during handshake and subsequent live frames.
+			for chunk := range workerSlot.frameCh {
+				if sessCtx.Err() != nil {
+					return
+				}
+				frames, ferr := enc.Feed(sessCtx, chunk)
+				if ferr != nil {
+					ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
+						ProviderID: workerSlot.id,
+						SessionID:  ps.sessionID,
+						Type:       EventError,
+						Message:    ferr.Error(),
+					})
+					return
+				}
+				for _, fr := range frames {
+					if perr := sess.PushFrame(sessCtx, fr); perr != nil {
 						ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
 							ProviderID: workerSlot.id,
 							SessionID:  ps.sessionID,
 							Type:       EventError,
-							Message:    ferr.Error(),
+							Message:    perr.Error(),
 						})
 						return
 					}
-					for _, fr := range frames {
-						if perr := workerSlot.sess.PushFrame(ctx, fr); perr != nil {
-							ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
-								ProviderID: workerSlot.id,
-								SessionID:  ps.sessionID,
-								Type:       EventError,
-								Message:    perr.Error(),
-							})
-							return
-						}
-					}
 				}
-			}(sl)
-		}(i, child, slot, m.Audio)
+			}
+		}(slot)
 	}
-	wg.Wait()
 
-	if startedCount == 0 {
-		return nil, fmt.Errorf("vkplugin: parallel %q failed to start any child: %w", p.cfg.ID, lastErr)
-	}
 	return ps, nil
 }
 
@@ -353,6 +365,7 @@ type parallelSession struct {
 	mu            sync.Mutex
 	cfg           ParallelConfig
 	ctx           context.Context
+	cancel        context.CancelFunc
 	sessionID     string
 	onEvent       func(TranscriptEvent)
 	observer      CandidateObserver
@@ -492,7 +505,7 @@ func (ps *parallelSession) PushFrame(ctx context.Context, frame EncodedFrame) er
 	ps.mu.Unlock()
 
 	for _, slot := range slots {
-		if slot.sess == nil || slot.frameCh == nil {
+		if slot.frameCh == nil {
 			continue
 		}
 		cp := make([]int16, len(pcm))
@@ -500,7 +513,7 @@ func (ps *parallelSession) PushFrame(ctx context.Context, frame EncodedFrame) er
 		select {
 		case slot.frameCh <- cp:
 		default:
-			// Drop oldest queued frame under extreme backpressure instead of blocking caller/peers.
+			// Drop frame under extreme backpressure instead of blocking caller/peers.
 		}
 	}
 	return nil
@@ -516,12 +529,9 @@ func (ps *parallelSession) Finish(ctx context.Context) error {
 	copy(slots, ps.slots)
 	ps.mu.Unlock()
 
-	// Drain each slot's async worker, flush encoder, and call Finish concurrently.
+	// Drain each slot's async dial + pre-buffered worker, flush encoder, and call Finish concurrently.
 	var wg sync.WaitGroup
 	for _, slot := range slots {
-		if slot.sess == nil {
-			continue
-		}
 		wg.Add(1)
 		go func(sl *parallelSlot) {
 			defer wg.Done()
@@ -529,15 +539,25 @@ func (ps *parallelSession) Finish(ctx context.Context) error {
 			if sl.workerDone != nil {
 				<-sl.workerDone
 			}
-			if sl.enc != nil {
-				if tail, err := sl.enc.Flush(ctx); err == nil {
+			sl.mu.Lock()
+			enc := sl.enc
+			sess := sl.sess
+			sl.mu.Unlock()
+			if sess == nil {
+				if enc != nil {
+					_ = enc.Close(context.Background())
+				}
+				return
+			}
+			if enc != nil {
+				if tail, err := enc.Flush(ctx); err == nil {
 					for _, fr := range tail {
-						_ = sl.sess.PushFrame(ctx, fr)
+						_ = sess.PushFrame(ctx, fr)
 					}
 				}
-				_ = sl.enc.Close(ctx)
+				_ = enc.Close(ctx)
 			}
-			if err := sl.sess.Finish(ctx); err != nil {
+			if err := sess.Finish(ctx); err != nil {
 				ps.handleChildEvent(sl.idx, TranscriptEvent{
 					ProviderID: sl.id,
 					SessionID:  ps.sessionID,
@@ -581,9 +601,15 @@ func (ps *parallelSession) Finish(ctx context.Context) error {
 
 	// Cancel any straggler children so sockets don't leak.
 	for _, sl := range slots {
-		if !sl.done && sl.sess != nil {
-			_ = sl.sess.Cancel()
+		sl.mu.Lock()
+		sess := sl.sess
+		sl.mu.Unlock()
+		if !sl.done && sess != nil {
+			_ = sess.Cancel()
 		}
+	}
+	if ps.cancel != nil {
+		ps.cancel()
 	}
 
 	winnerIdx, selErr := ps.cfg.Selector.Select(ctx, cands)
@@ -608,6 +634,28 @@ func (ps *parallelSession) Finish(ctx context.Context) error {
 	if obs != nil {
 		obs(sid, true, cands)
 	}
+	// Distinguish clean silence (at least one healthy channel succeeded with empty transcript)
+	// from genuine provider/network failures. Clean silence must settle as EventFinal("") so
+	// outer FailoverProvider does NOT put the healthy primary dual-channel into a 20s cooldown!
+	anyCleanSuccess := false
+	for _, c := range cands {
+		if c.Err == "" {
+			anyCleanSuccess = true
+			break
+		}
+	}
+	if anyCleanSuccess {
+		if cb != nil {
+			cb(TranscriptEvent{
+				ProviderID: ps.cfg.ID,
+				SessionID:  sid,
+				Type:       EventFinal,
+				Text:       "",
+			})
+		}
+		return nil
+	}
+
 	errMsg := "all parallel channels failed"
 	if selErr != nil {
 		errMsg = selErr.Error()
@@ -641,16 +689,25 @@ func (ps *parallelSession) Cancel() error {
 	copy(slots, ps.slots)
 	ps.mu.Unlock()
 
+	// Abort any in-flight child dials immediately before waiting for workers to exit.
+	if ps.cancel != nil {
+		ps.cancel()
+	}
+
 	for _, sl := range slots {
 		sl.closeQueue()
 		if sl.workerDone != nil {
 			<-sl.workerDone
 		}
-		if sl.enc != nil {
-			_ = sl.enc.Close(context.Background())
+		sl.mu.Lock()
+		enc := sl.enc
+		sess := sl.sess
+		sl.mu.Unlock()
+		if enc != nil {
+			_ = enc.Close(context.Background())
 		}
-		if sl.sess != nil {
-			_ = sl.sess.Cancel()
+		if sess != nil {
+			_ = sess.Cancel()
 		}
 	}
 	return nil

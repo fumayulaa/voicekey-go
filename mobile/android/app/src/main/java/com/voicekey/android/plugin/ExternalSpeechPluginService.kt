@@ -3,10 +3,12 @@ package com.voicekey.android.plugin
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import com.brycewg.asrkb.aidl.IExternalSpeechService
 import com.brycewg.asrkb.aidl.ISpeechCallback
 import com.brycewg.asrkb.aidl.SpeechConfig
+import com.voicekey.android.BuildConfig
 import com.voicekey.android.audio.PcmAudioRecorder
 import com.voicekey.android.core.SessionListener
 import com.voicekey.android.core.VoiceKeyRuntime
@@ -36,10 +38,12 @@ class ExternalSpeechPluginService : Service() {
         val id: Int,
         val nativeHandle: Long,
         val callback: ISpeechCallback?,
+        val createdAtMs: Long,
         val recorder: PcmAudioRecorder? = null,
         val injectPcm: ByteArray? = null,
         var injectOffset: Int = 0,
-        var pushedBytes: Long = 0L
+        var pushedBytes: Long = 0L,
+        var smoothedAmp: Float = 0.08f
     )
 
     private val binder = object : IExternalSpeechService.Stub() {
@@ -60,11 +64,15 @@ class ExternalSpeechPluginService : Service() {
                 pcm
             }
             if (bs.pushedBytes == 0L) {
-                Log.i(TAG, "writePcm first frame sid=$sessionId bytes=${frame.size} injected=${bs.injectPcm != null}")
+                val firstFrameMs = SystemClock.elapsedRealtime() - bs.createdAtMs
+                Log.i(TAG, "writePcm first frame sid=$sessionId bytes=${frame.size} firstFrameMs=$firstFrameMs injected=${bs.injectPcm != null}")
             }
             bs.pushedBytes += frame.size
-            val amp = computePcm16Amplitude(frame, 0, frame.size)
-            runCatching { bs.callback?.onAmplitude(sessionId, amp) }
+            val rawAmp = computePcm16Amplitude(frame, 0, frame.size)
+            // Fast attack / smooth release envelope for fluid keyboard equalizer bars
+            val alpha = if (rawAmp > bs.smoothedAmp) 0.65f else 0.35f
+            bs.smoothedAmp = (bs.smoothedAmp * (1f - alpha) + rawAmp * alpha).coerceIn(0.06f, 1.0f)
+            runCatching { bs.callback?.onAmplitude(sessionId, bs.smoothedAmp) }
             VoiceKeyRuntime.pushPcm16(bs.nativeHandle, frame, 0, frame.size)
         }
 
@@ -122,6 +130,7 @@ class ExternalSpeechPluginService : Service() {
         callback: ISpeechCallback?,
         pushPcmOnly: Boolean
     ): Int {
+        val t0 = SystemClock.elapsedRealtime()
         val sid = nextSessionId.getAndIncrement()
         val profileId = config?.vendorId?.trim().orEmpty()
         Log.i(TAG, "createSession sid=$sid pushPcmOnly=$pushPcmOnly profile='${profileId.ifEmpty { "<active>" }}'")
@@ -159,7 +168,7 @@ class ExternalSpeechPluginService : Service() {
             return -3
         }
 
-        val injectPcm = if (pushPcmOnly) loadOptionalInjectWav() else null
+        val injectPcm = if (BuildConfig.DEBUG && pushPcmOnly) loadOptionalInjectWav() else null
         var rec: PcmAudioRecorder? = null
         if (!pushPcmOnly) {
             val r = PcmAudioRecorder(this)
@@ -184,7 +193,9 @@ class ExternalSpeechPluginService : Service() {
             runCatching { callback?.onState(sid, 1, "recording") }
         }
 
-        sessions[sid] = BoundSession(sid, sh, callback, rec, injectPcm)
+        val readyMs = SystemClock.elapsedRealtime() - t0
+        Log.i(TAG, "createSession ready sid=$sid readyMs=$readyMs")
+        sessions[sid] = BoundSession(sid, sh, callback, t0, rec, injectPcm)
         return sid
     }
 
@@ -200,6 +211,7 @@ class ExternalSpeechPluginService : Service() {
     }
 
     private fun loadOptionalInjectWav(): ByteArray? {
+        if (!BuildConfig.DEBUG) return null
         val f = File(getExternalFilesDir(null) ?: return null, E2E_INJECT_FILENAME)
         if (!f.isFile || !f.canRead()) return null
         return runCatching {
@@ -246,6 +258,7 @@ class ExternalSpeechPluginService : Service() {
     override fun onBind(intent: Intent?): IBinder {
         Log.i(TAG, "onBind action=${intent?.action}")
         VoiceKeyRuntime.ensureInitialized(this)
+        VoiceKeyRuntime.prewarm(this)
         return binder
     }
 

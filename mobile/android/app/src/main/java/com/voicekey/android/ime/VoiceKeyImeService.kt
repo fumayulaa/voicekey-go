@@ -11,6 +11,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
+import com.voicekey.android.BuildConfig
 import com.voicekey.android.core.VoiceKeyRuntime
 
 /**
@@ -33,11 +34,13 @@ class VoiceKeyImeService : InputMethodService(), VoicePanelHost {
         super.onCreate()
         VoiceKeyRuntime.ensureInitialized(this)
         VoiceKeyRuntime.prewarm(this)
-        val filter = IntentFilter("com.voicekey.android.ACTION_IME_TEST_WAV")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(testWavReceiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(testWavReceiver, filter)
+        if (BuildConfig.DEBUG) {
+            val filter = IntentFilter("com.voicekey.android.ACTION_IME_TEST_WAV")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(testWavReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(testWavReceiver, filter)
+            }
         }
     }
 
@@ -111,7 +114,9 @@ class VoiceKeyImeService : InputMethodService(), VoicePanelHost {
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(testWavReceiver) }
+        if (BuildConfig.DEBUG) {
+            runCatching { unregisterReceiver(testWavReceiver) }
+        }
         panel?.cancelDictation()
         super.onDestroy()
     }

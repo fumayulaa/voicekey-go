@@ -113,26 +113,36 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, dp(10))
         })
 
-        val badgeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (b in listOf("NEON Opus", "0 无障碍", "16KB 对齐", "长按空格语音")) {
-            badgeRow.addView(TextView(this).apply {
-                text = b
-                isSingleLine = true
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setTextColor(if (b == "0 无障碍") teal else fgSub)
-                background = cardBg(bgInput, 10, border)
-                setPadding(dp(8), dp(4), dp(8), dp(4))
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(6)
+        // 2x2 responsive badge grid so all 4 labels fit cleanly at 560dpi without horizontal clipping
+        val badgeLabels = listOf("ARM64 NEON Opus", "0 无障碍", "16KB 页对齐", "长按空格内嵌")
+        val badgeGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (rowIdx in 0 until 2) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (colIdx in 0 until 2) {
+                val b = badgeLabels[rowIdx * 2 + colIdx]
+                row.addView(TextView(this).apply {
+                    text = b
+                    isSingleLine = true
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(if (b == "0 无障碍") teal else fgSub)
+                    background = cardBg(bgInput, 10, border)
+                    setPadding(dp(8), dp(5), dp(8), dp(5))
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (colIdx == 0) marginEnd = dp(6)
+                })
+            }
+            badgeGrid.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (rowIdx == 0) bottomMargin = dp(6)
             })
         }
-        heroCard.addView(android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(badgeRow)
-        })
+        heroCard.addView(badgeGrid)
 
         statusBanner = TextView(this).apply {
-            text = "✓ 核心引擎就绪 · 长按小企鹅空格直接语音（不占工具栏位）"
+            text = "✓ 核心引擎就绪 · 按住小企鹅空格直接语音，松手即出字"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(teal)
             setPadding(0, dp(10), 0, 0)

@@ -22,6 +22,7 @@ type fakeProvider struct {
 	kind        string
 	codec       vkplugin.AudioCodec
 	startErr    error
+	startDelay  time.Duration
 	midErr      bool
 	delay       time.Duration
 	partialText string
@@ -59,7 +60,14 @@ func (p *fakeProvider) Init(map[string]any, string) error        { return nil }
 func (p *fakeProvider) Prewarm(context.Context) error            { return nil }
 func (p *fakeProvider) VerifyAuth(context.Context, string) error { return nil }
 func (p *fakeProvider) Close() error                             { return nil }
-func (p *fakeProvider) StartSession(_ context.Context, sid string, onEvent func(vkplugin.TranscriptEvent)) (vkplugin.Session, error) {
+func (p *fakeProvider) StartSession(ctx context.Context, sid string, onEvent func(vkplugin.TranscriptEvent)) (vkplugin.Session, error) {
+	if p.startDelay > 0 {
+		select {
+		case <-time.After(p.startDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if p.startErr != nil {
 		return nil, p.startErr
 	}
@@ -445,5 +453,163 @@ func TestOpenAIHTTPProviderAndPolishFallback(t *testing.T) {
 	_ = s2.Finish(ctx)
 	if !strings.Contains(goodOut, "Magpie") || strings.Contains(goodOut, "嗯那个") {
 		t.Fatalf("expected polished text, got %q", goodOut)
+	}
+}
+
+func TestParallelAsyncStartZeroBlockPrebuffer(t *testing.T) {
+	slowA := &fakeProvider{
+		id:         "slow_doubao",
+		codec:      vkplugin.CodecOpus,
+		startDelay: 220 * time.Millisecond,
+		finalText:  "异步握手零吞字。",
+	}
+	slowB := &fakeProvider{
+		id:         "slow_qwen",
+		codec:      vkplugin.CodecPCM16,
+		startDelay: 180 * time.Millisecond,
+		finalText:  "异步握手零吞字",
+	}
+
+	par, err := vkplugin.NewParallelProvider(vkplugin.ParallelConfig{
+		ID:           "parallel:async",
+		Children:     []vkplugin.Provider{slowA, slowB},
+		Selector:     vkplugin.PrimarySelector{},
+		GraceTimeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewParallelProvider: %v", err)
+	}
+
+	var mu sync.Mutex
+	var gotFinal string
+	t0 := time.Now()
+	sess, err := par.StartSession(context.Background(), "async-1", func(ev vkplugin.TranscriptEvent) {
+		if ev.Type == vkplugin.EventFinal {
+			mu.Lock()
+			gotFinal = ev.Text
+			mu.Unlock()
+		}
+	})
+	startElapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if startElapsed > 80*time.Millisecond {
+		t.Fatalf("StartSession blocked for %v; expected <80ms non-blocking return", startElapsed)
+	}
+
+	// Push 5 chunks immediately BEFORE either child finishes dialing.
+	for i := 0; i < 5; i++ {
+		if err := sess.PushFrame(context.Background(), vkplugin.EncodedFrame{PCM16: synthSpeech(640)}); err != nil {
+			t.Fatalf("PushFrame[%d]: %v", i, err)
+		}
+	}
+	if err := sess.Finish(context.Background()); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	slowB.mu.Lock()
+	bFrames := len(slowB.frames)
+	slowB.mu.Unlock()
+	if bFrames < 10 {
+		t.Fatalf("expected all pre-buffered frames (>=10) delivered to slow_qwen, got %d", bFrames)
+	}
+	slowA.mu.Lock()
+	aOpus := len(slowA.opusLens)
+	slowA.mu.Unlock()
+	if aOpus < 9 {
+		t.Fatalf("expected pre-buffered Opus frames (>=9) delivered to slow_doubao, got %d", aOpus)
+	}
+	mu.Lock()
+	finalText := gotFinal
+	mu.Unlock()
+	if finalText != "异步握手零吞字。" {
+		t.Fatalf("got final %q, want %q", finalText, "异步握手零吞字。")
+	}
+}
+
+func TestParallelCancelDuringAsyncDial(t *testing.T) {
+	verySlow := &fakeProvider{
+		id:         "very_slow",
+		startDelay: 2 * time.Second,
+		finalText:  "should not emit",
+	}
+	par, err := vkplugin.NewParallelProvider(vkplugin.ParallelConfig{
+		ID:       "parallel:cancel",
+		Children: []vkplugin.Provider{verySlow},
+	})
+	if err != nil {
+		t.Fatalf("NewParallelProvider: %v", err)
+	}
+	sess, err := par.StartSession(context.Background(), "cancel-1", func(ev vkplugin.TranscriptEvent) {
+		t.Errorf("unexpected event after cancel: %+v", ev)
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	_ = sess.PushFrame(context.Background(), vkplugin.EncodedFrame{PCM16: synthSpeech(320)})
+	t0 := time.Now()
+	if err := sess.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if d := time.Since(t0); d > 300*time.Millisecond {
+		t.Fatalf("Cancel took %v; expected immediate abort of async dial", d)
+	}
+}
+
+func TestSilenceDoesNotTriggerFailoverCooldown(t *testing.T) {
+	doubao := &fakeProvider{id: "doubao", codec: vkplugin.CodecPCM16, finalText: ""}
+	qwen := &fakeProvider{id: "qwen", codec: vkplugin.CodecPCM16, finalText: ""}
+	backup := &fakeProvider{id: "wetype", codec: vkplugin.CodecPCM16, finalText: "不应降级到备路"}
+
+	par, err := vkplugin.NewParallelProvider(vkplugin.ParallelConfig{
+		ID:       "parallel:dual",
+		Children: []vkplugin.Provider{doubao, qwen},
+		Selector: vkplugin.PrimarySelector{},
+	})
+	if err != nil {
+		t.Fatalf("NewParallelProvider: %v", err)
+	}
+	fo, err := vkplugin.NewFailoverProvider(vkplugin.FailoverConfig{
+		ID:       "failover:main",
+		Children: []vkplugin.Provider{par, backup},
+		Cooldown: 20 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverProvider: %v", err)
+	}
+
+	// Utterance 1: pure silence -> both primary channels cleanly return empty text.
+	var ev1 vkplugin.TranscriptEvent
+	s1, err := fo.StartSession(context.Background(), "sil-1", func(ev vkplugin.TranscriptEvent) {
+		if ev.Type == vkplugin.EventFinal || ev.Type == vkplugin.EventError {
+			ev1 = ev
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartSession(1): %v", err)
+	}
+	_ = s1.PushFrame(context.Background(), vkplugin.EncodedFrame{PCM16: make([]int16, 640)})
+	_ = s1.Finish(context.Background())
+	if ev1.Type != vkplugin.EventFinal || ev1.Text != "" {
+		t.Fatalf("expected clean EventFinal empty on silence, got %+v", ev1)
+	}
+
+	// Utterance 2 immediately after (inside 20s window): must still hit primary doubao, NOT backup wetype!
+	doubao.finalText = "主力双路未冷却。"
+	qwen.finalText = "主力双路未冷却"
+	var ev2 vkplugin.TranscriptEvent
+	s2, err := fo.StartSession(context.Background(), "sil-2", func(ev vkplugin.TranscriptEvent) {
+		if ev.Type == vkplugin.EventFinal || ev.Type == vkplugin.EventError {
+			ev2 = ev
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartSession(2): %v", err)
+	}
+	_ = s2.PushFrame(context.Background(), vkplugin.EncodedFrame{PCM16: synthSpeech(640)})
+	_ = s2.Finish(context.Background())
+	if ev2.Type != vkplugin.EventFinal || ev2.ProviderID != "doubao" || ev2.Text != "主力双路未冷却。" {
+		t.Fatalf("expected immediate follow-up utterance to stay on primary doubao, got %+v", ev2)
 	}
 }

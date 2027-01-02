@@ -52,10 +52,10 @@
             </intent-filter>
         </service>
 
-        <!-- Headless On-Device Diagnostic Service (real WAV JNI/network test without waking Display 0) -->
+        <!-- Headless On-Device Diagnostic Service (not exported in release builds; debug manifest opts in) -->
         <service
             android:name=".core.VoiceKeyDiagService"
-            android:exported="true" />
+            android:exported="false" />
 
         <!-- Mode 2: Minimal Multi-Profile Voice-Only IME (zero custom pinyin keyboard) -->
         <service
