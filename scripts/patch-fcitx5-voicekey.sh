@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Reproducibly patch an official fcitx5-android-bibi-keyboard arm64-v8a APK so
-# long-pressing the Spacebar binds com.voicekey.android/.plugin.ExternalSpeechPluginService
-# first (with BiBi fallback), eliminating any separate toolbar microphone slot.
+# Reproducibly patch an official fcitx5-android-bibi-keyboard arm64-v8a APK so:
+#  1. Long-pressing Spacebar prioritizes com.voicekey.android/.plugin.ExternalSpeechPluginService
+#     (with automatic fallback to BiBi Pro/OSS), eliminating any separate toolbar mic slot.
+#  2. The inline voice overlay (jaygoo.widget.wlv.WaveLineView) is replaced with a crisp
+#     hardware-accelerated ColorOS system-IME-aligned Canvas UI (title, dynamic hint,
+#     39-bar Gaussian blue equalizer, bottom curved dome + vector microphone icon) and
+#     appears immediately at 0ms without blank flash.
 # Keeps resources.arsc, res/*, and all native lib/arm64-v8a/*.so untouched byte-for-byte.
 set -euo pipefail
 
@@ -11,17 +15,24 @@ KEYSTORE="${3:-/home/ccds/.android/debug.keystore}"
 KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
 KS_PASS="${KS_PASS:-pass:android}"
 KEY_PASS="${KEY_PASS:-pass:android}"
-BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}/build-tools/36.0.0}"
+SDK_ROOT="${ANDROID_SDK_ROOT:-/home/ccds/android-sdk}"
+BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$SDK_ROOT/build-tools/36.0.0}"
+ANDROID_JAR="${ANDROID_JAR:-$SDK_ROOT/platforms/android-36/android.jar}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WLV_JAVA="$SCRIPT_DIR/../mobile/android/fcitx5-integration/WaveLineView.java"
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+# 1. Decode DEX only (-r keeps resources untouched)
 apktool d -r -f -o "$WORKDIR/decoded" "$IN_APK"
 
+# 2. Patch AsrkbSpeechClient candidate order + instant VoiceOverlay visibility
 python3 - "$WORKDIR/decoded" <<'PY'
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1])
+
 smali = root / "smali/org/fcitx/fcitx5/android/link/AsrkbSpeechClient.smali"
 stxt = smali.read_text(encoding="utf-8")
 old = """    new-instance v5, Landroid/content/ComponentName;
@@ -113,14 +124,55 @@ new = """    new-instance v9, Landroid/content/ComponentName;
 if "com.voicekey.android" not in stxt:
     assert old in stxt, "AsrkbSpeechClient.smali candidate block not found"
     smali.write_text(stxt.replace(old, new, 1), encoding="utf-8")
+
+# Make WaveformView VISIBLE immediately on showVoiceOverlay() (no 200ms blank flash)
+lam = root / "smali/org/fcitx/fcitx5/android/input/keyboard/CommonKeyActionListener$$ExternalSyntheticLambda3.smali"
+ltxt = lam.read_text(encoding="utf-8")
+old_vis = """    invoke-virtual {v7, v0}, Lorg/fcitx/fcitx5/android/input/voice/WaveformView;->setWaveformColor(I)V
+
+    .line 283
+    .line 284
+    .line 285
+    const/4 v0, 0x4
+
+    .line 286
+    invoke-virtual {v7, v0}, Landroid/view/View;->setVisibility(I)V"""
+new_vis = old_vis.replace("const/4 v0, 0x4", "const/4 v0, 0x0", 1)
+if old_vis in ltxt:
+    lam.write_text(ltxt.replace(old_vis, new_vis, 1), encoding="utf-8")
+
+# Strip R8-inlined SurfaceView.getHolder() teardown in WaveformView.onDetachedFromWindow()
+# because our ColorOS WaveLineView is a pure hardware-accelerated android.view.View.
+wvf = root / "smali/org/fcitx/fcitx5/android/input/voice/WaveformView.smali"
+wtxt = wvf.read_text(encoding="utf-8")
+import re
+wtxt_new, n = re.subn(
+    r"    :try_start_3\n.*?    :try_end_3\n    \.catchall \{:try_start_3 \.\. :try_end_3\} :catchall_1\n",
+    "",
+    wtxt,
+    count=1,
+    flags=re.S,
+)
+assert n == 1, "SurfaceView.getHolder() block not found in WaveformView.smali"
+wvf.write_text(wtxt_new, encoding="utf-8")
 PY
 
-apktool b "$WORKDIR/decoded" -o "$WORKDIR/dex_only.apk"
+# 3. Compile ColorOS-aligned WaveLineView.java -> DEX -> smali and replace jaygoo.widget.wlv
+mkdir -p "$WORKDIR/wlv/classes" "$WORKDIR/wlv/dex" "$WORKDIR/wlv/smali"
+javac --release 17 -cp "$ANDROID_JAR" -d "$WORKDIR/wlv/classes" "$WLV_JAVA"
+"$BUILD_TOOLS/d8" --min-api 23 --lib "$ANDROID_JAR" --output "$WORKDIR/wlv/dex" "$WORKDIR/wlv/classes/jaygoo/widget/wlv/WaveLineView.class"
+baksmali d "$WORKDIR/wlv/dex/classes.dex" -o "$WORKDIR/wlv/smali"
+rm -f "$WORKDIR/decoded/smali/jaygoo/widget/wlv/"*.smali
+cp "$WORKDIR/wlv/smali/jaygoo/widget/wlv/WaveLineView.smali" "$WORKDIR/decoded/smali/jaygoo/widget/wlv/WaveLineView.smali"
 
-python3 - "$IN_APK" "$WORKDIR/dex_only.apk" "$WORKDIR/unsigned.apk" <<'PY'
+# 4. Assemble updated classes.dex
+smali a "$WORKDIR/decoded/smali" -o "$WORKDIR/classes.dex"
+
+# 5. Patch binary AXML AndroidManifest.xml (<queries> += com.voicekey.android) & repack APK
+python3 - "$IN_APK" "$WORKDIR/classes.dex" "$WORKDIR/unsigned.apk" <<'PY'
 import struct, sys, zipfile
 
-src_apk, dex_apk, out_apk = sys.argv[1], sys.argv[2], sys.argv[3]
+src_apk, new_dex_path, out_apk = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def patch_axml_add_query_package(raw: bytes, pkg: str) -> bytes:
     f_type, f_hdr, f_sz = struct.unpack_from("<HHI", raw, 0)
@@ -181,8 +233,7 @@ def patch_axml_add_query_package(raw: bytes, pkg: str) -> bytes:
     assert inserted
     return struct.pack("<HHI", f_type, f_hdr, 8 + len(new_sp) + len(rest)) + new_sp + bytes(rest)
 
-with zipfile.ZipFile(dex_apk, "r") as zdex:
-    new_dex = zdex.read("classes.dex")
+new_dex = open(new_dex_path, "rb").read()
 with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout:
     new_manifest = patch_axml_add_query_package(zin.read("AndroidManifest.xml"), "com.voicekey.android")
     for info in zin.infolist():
@@ -211,4 +262,4 @@ PY
   "$WORKDIR/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify -v "$OUT_APK"
 "$BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$OUT_APK" | tail -n 5
-echo "Patched APK ready: $OUT_APK"
+echo "Patched ColorOS-aligned fcitx5 APK ready: $OUT_APK"

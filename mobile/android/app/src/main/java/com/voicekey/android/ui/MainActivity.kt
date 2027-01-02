@@ -114,7 +114,7 @@ class MainActivity : Activity() {
         })
 
         val badgeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (b in listOf("ARM64 NEON Opus", "0 无障碍", "16KB 页对齐", "长按空格内嵌")) {
+        for (b in listOf("NEON Opus", "0 无障碍", "16KB 对齐", "长按空格语音")) {
             badgeRow.addView(TextView(this).apply {
                 text = b
                 isSingleLine = true
