@@ -55,6 +55,13 @@ class MainActivity : Activity() {
         }
         root.addView(statusText)
 
+        // Real scratchpad EditText for immediate IME/voice ergonomics verification
+        root.addView(EditText(this).apply {
+            hint = "点此测试语音输入与小企鹅一键互切..."
+            minLines = 2
+            textSize = 14f
+        })
+
         // Open Android IME settings
         root.addView(Button(this).apply {
             text = "打开系统输入法设置（启用 VoiceKey 语音面板）"

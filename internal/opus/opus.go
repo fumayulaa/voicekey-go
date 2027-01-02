@@ -59,6 +59,7 @@ func initRuntime(ctx context.Context) error {
 
 type Encoder struct {
 	mu          sync.Mutex
+	native      NativeEncoderBackend
 	mod         api.Module
 	fnAlloc     api.Function
 	fnFree      api.Function
@@ -74,9 +75,6 @@ type Encoder struct {
 }
 
 func NewEncoder(ctx context.Context, cfg Config) (*Encoder, error) {
-	if err := initRuntime(ctx); err != nil {
-		return nil, err
-	}
 	if cfg.SampleRate == 0 {
 		cfg.SampleRate = 16000
 	}
@@ -88,6 +86,15 @@ func NewEncoder(ctx context.Context, cfg Config) (*Encoder, error) {
 	}
 	if cfg.Complexity == 0 {
 		cfg.Complexity = 5
+	}
+	if nb, ok, err := tryNewNativeBackend(cfg); ok {
+		if err != nil {
+			return nil, err
+		}
+		return &Encoder{native: nb, channels: cfg.Channels}, nil
+	}
+	if err := initRuntime(ctx); err != nil {
+		return nil, err
 	}
 
 	mcfg := wazero.NewModuleConfig().WithName("").WithStartFunctions("_initialize")
@@ -172,6 +179,9 @@ func (e *Encoder) Encode(ctx context.Context, pcm []int16) ([]byte, uint32, erro
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.native != nil {
+		return e.native.Encode(pcm)
+	}
 	if e.mod == nil {
 		return nil, 0, errors.New("opus encoder closed")
 	}
@@ -221,6 +231,11 @@ func (e *Encoder) Encode(ctx context.Context, pcm []int16) ([]byte, uint32, erro
 func (e *Encoder) Close(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.native != nil {
+		err := e.native.Close()
+		e.native = nil
+		return err
+	}
 	if e.mod == nil {
 		return nil
 	}

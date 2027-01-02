@@ -228,17 +228,28 @@ func (p *ParallelProvider) Close() error {
 }
 
 type parallelSlot struct {
-	idx      int
-	provider Provider
-	id       string
-	name     string
-	enc      *frameEncoder
-	sess     Session
-	started  time.Time
-	done     bool
-	text     string
-	errMsg   string
-	latency  int64
+	idx        int
+	provider   Provider
+	id         string
+	name       string
+	enc        *frameEncoder
+	sess       Session
+	frameCh    chan []int16
+	workerDone chan struct{}
+	closeOnce  sync.Once
+	started    time.Time
+	done       bool
+	text       string
+	errMsg     string
+	latency    int64
+}
+
+func (sl *parallelSlot) closeQueue() {
+	sl.closeOnce.Do(func() {
+		if sl.frameCh != nil {
+			close(sl.frameCh)
+		}
+	})
 }
 
 func (p *ParallelProvider) StartSession(ctx context.Context, sessionID string, onEvent func(TranscriptEvent)) (Session, error) {
@@ -296,8 +307,38 @@ func (p *ParallelProvider) StartSession(ctx context.Context, sessionID string, o
 			startMu.Lock()
 			sl.enc = enc
 			sl.sess = sess
+			sl.frameCh = make(chan []int16, 256)
+			sl.workerDone = make(chan struct{})
 			startedCount++
 			startMu.Unlock()
+
+			// Independent per-slot async worker so a slow channel never stalls fast channels.
+			go func(workerSlot *parallelSlot) {
+				defer close(workerSlot.workerDone)
+				for chunk := range workerSlot.frameCh {
+					frames, ferr := workerSlot.enc.Feed(ctx, chunk)
+					if ferr != nil {
+						ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
+							ProviderID: workerSlot.id,
+							SessionID:  ps.sessionID,
+							Type:       EventError,
+							Message:    ferr.Error(),
+						})
+						return
+					}
+					for _, fr := range frames {
+						if perr := workerSlot.sess.PushFrame(ctx, fr); perr != nil {
+							ps.handleChildEvent(workerSlot.idx, TranscriptEvent{
+								ProviderID: workerSlot.id,
+								SessionID:  ps.sessionID,
+								Type:       EventError,
+								Message:    perr.Error(),
+							})
+							return
+						}
+					}
+				}
+			}(sl)
 		}(i, child, slot, m.Audio)
 	}
 	wg.Wait()
@@ -450,38 +491,18 @@ func (ps *parallelSession) PushFrame(ctx context.Context, frame EncodedFrame) er
 	copy(slots, ps.slots)
 	ps.mu.Unlock()
 
-	var wg sync.WaitGroup
 	for _, slot := range slots {
-		if slot.sess == nil || slot.enc == nil {
+		if slot.sess == nil || slot.frameCh == nil {
 			continue
 		}
-		wg.Add(1)
-		go func(sl *parallelSlot) {
-			defer wg.Done()
-			frames, err := sl.enc.Feed(ctx, pcm)
-			if err != nil {
-				ps.handleChildEvent(sl.idx, TranscriptEvent{
-					ProviderID: sl.id,
-					SessionID:  ps.sessionID,
-					Type:       EventError,
-					Message:    err.Error(),
-				})
-				return
-			}
-			for _, fr := range frames {
-				if err := sl.sess.PushFrame(ctx, fr); err != nil {
-					ps.handleChildEvent(sl.idx, TranscriptEvent{
-						ProviderID: sl.id,
-						SessionID:  ps.sessionID,
-						Type:       EventError,
-						Message:    err.Error(),
-					})
-					return
-				}
-			}
-		}(slot)
+		cp := make([]int16, len(pcm))
+		copy(cp, pcm)
+		select {
+		case slot.frameCh <- cp:
+		default:
+			// Drop oldest queued frame under extreme backpressure instead of blocking caller/peers.
+		}
 	}
-	wg.Wait()
 	return nil
 }
 
@@ -495,7 +516,7 @@ func (ps *parallelSession) Finish(ctx context.Context) error {
 	copy(slots, ps.slots)
 	ps.mu.Unlock()
 
-	// Flush encoders & call Finish on all active children concurrently.
+	// Drain each slot's async worker, flush encoder, and call Finish concurrently.
 	var wg sync.WaitGroup
 	for _, slot := range slots {
 		if slot.sess == nil {
@@ -504,6 +525,10 @@ func (ps *parallelSession) Finish(ctx context.Context) error {
 		wg.Add(1)
 		go func(sl *parallelSlot) {
 			defer wg.Done()
+			sl.closeQueue()
+			if sl.workerDone != nil {
+				<-sl.workerDone
+			}
 			if sl.enc != nil {
 				if tail, err := sl.enc.Flush(ctx); err == nil {
 					for _, fr := range tail {
@@ -617,6 +642,10 @@ func (ps *parallelSession) Cancel() error {
 	ps.mu.Unlock()
 
 	for _, sl := range slots {
+		sl.closeQueue()
+		if sl.workerDone != nil {
+			<-sl.workerDone
+		}
 		if sl.enc != nil {
 			_ = sl.enc.Close(context.Background())
 		}

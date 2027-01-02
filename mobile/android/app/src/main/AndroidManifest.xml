@@ -41,6 +41,21 @@
             </intent-filter>
         </service>
 
+        <!-- Mode 1C: Standard Android RecognitionService -->
+        <service
+            android:name=".plugin.VoiceKeyRecognitionService"
+            android:exported="true"
+            android:label="@string/ime_name">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+        </service>
+
+        <!-- Headless On-Device Diagnostic Service (real WAV JNI/network test without waking Display 0) -->
+        <service
+            android:name=".core.VoiceKeyDiagService"
+            android:exported="true" />
+
         <!-- Mode 2: Minimal Multi-Profile Voice-Only IME (zero custom pinyin keyboard) -->
         <service
             android:name=".ime.VoiceKeyImeService"
